@@ -651,12 +651,12 @@ internal static class UnifiedTests
         try
         {
             string bRoot = Path.Combine(root, ".xaero-converter-backups");
-            string h2gDir = Path.Combine(bRoot, "20261225-183000_host-to-guest");
-            string g2hDir = Path.Combine(bRoot, "20261225-183000_guest-to-host");
+            string h2gDir = Path.Combine(bRoot, "20200101-120000_host-to-guest");
+            string g2hDir = Path.Combine(bRoot, "20200101-120000_guest-to-host");
             // 故意让同一秒内 host-to-guest 字母序靠后，但 Timestamp 毫秒更早，且已标记还原
             CreateFile(Path.Combine(h2gDir, "backup_manifest.txt"),
                 "Type=XaeroHostToGuest\r\n" +
-                "Timestamp=2026-12-25 18:30:00.100\r\n" +
+                "Timestamp=2020-01-01 12:00:00.100\r\n" +
                 "XaeroRoot=" + root + "\r\n" +
                 "SourceSave=HostA\r\n" +
                 "TargetSave=Multiplayer_1.1.1.1\r\n" +
@@ -665,7 +665,7 @@ internal static class UnifiedTests
                 "Restored=1\r\n");
             CreateFile(Path.Combine(g2hDir, "backup_manifest.txt"),
                 "Type=XaeroGuestToHost\r\n" +
-                "Timestamp=2026-12-25 18:30:00.450\r\n" +
+                "Timestamp=2020-01-01 12:00:00.450\r\n" +
                 "XaeroRoot=" + root + "\r\n" +
                 "SourceSave=Multiplayer_1.1.1.1\r\n" +
                 "TargetSave=HostB\r\n" +
@@ -724,7 +724,7 @@ internal static class UnifiedTests
             string b1 = Path.Combine(root, ".xaero-converter-backups", "b1");
             CreateFile(Path.Combine(b1, "backup_manifest.txt"),
                 "Type=XaeroHostToGuest\r\n" +
-                "Timestamp=2026-12-25 18:31:00.000\r\n" +
+                "Timestamp=2020-01-01 12:01:00.000\r\n" +
                 "XaeroRoot=" + root + "\r\n" +
                 "SourceSave=HostSave\r\n" +
                 "TargetSave=Multiplayer_3.3.3.3\r\n" +
@@ -737,7 +737,7 @@ internal static class UnifiedTests
             string b2 = Path.Combine(root, ".xaero-converter-backups", "b2");
             CreateFile(Path.Combine(b2, "backup_manifest.txt"),
                 "Type=XaeroGuestToHost\r\n" +
-                "Timestamp=2026-12-25 18:31:00.500\r\n" +
+                "Timestamp=2020-01-01 12:01:00.500\r\n" +
                 "XaeroRoot=" + root + "\r\n" +
                 "SourceSave=Multiplayer_4.4.4.4\r\n" +
                 "TargetSave=RestoredSave\r\n" +
@@ -1520,7 +1520,7 @@ internal static class UnifiedTests
         try
         {
             string bRoot = Path.Combine(verRoot, ".mc-host-switcher-backups");
-            string validBackup = Path.Combine(bRoot, "20261225-190000_host-sync-only");
+            string validBackup = Path.Combine(bRoot, "20200101-120000_host-sync-only");
             string saveDir = Path.Combine(verRoot, "saves", "KeepMe");
             Directory.CreateDirectory(validBackup);
             Directory.CreateDirectory(saveDir);
