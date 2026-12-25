@@ -1,0 +1,20 @@
+# Build & Release outputs
+MCHostSwitcher.exe
+artifacts/
+release/
+
+# Backups & temp files
+*.bak
+*.bak*
+*.tmp
+.mc-host-switcher-backups/
+.xaero-converter-backups/
+
+# IDE & build caches
+.vs/
+bin/
+obj/
+*.user
+*.suo
+Thumbs.db
+desktop.ini
