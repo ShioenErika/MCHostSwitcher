@@ -70,9 +70,13 @@ namespace MCHostSwitcher.UI
         private readonly TableLayoutPanel stepsContainer;
         private readonly TableLayoutPanel serverHintRow;
         private readonly Label serverHintLabel;
+        private readonly MaterialButton backupHintBtn;
         private readonly MaterialButton serverHintBtn;
+        private string hostStepBadge;
+        private string mapStepBadge;
 
         public event EventHandler<WizardNavigateEventArgs> NavigateRequested;
+        public event EventHandler BackupRequested;
 
         public WizardScenario ActiveScenario
         {
@@ -82,7 +86,7 @@ namespace MCHostSwitcher.UI
         public WizardView()
         {
             AutoScroll = true;
-            Padding = ThemeManager.SPad(20, 14, 20, 20);
+            Padding = ThemeManager.SPad(20, 10, 20, 14);
             DoubleBuffered = true;
 
             rootLayout = new TableLayoutPanel();
@@ -108,7 +112,7 @@ namespace MCHostSwitcher.UI
             titlePanel.RowCount = 2;
             titlePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             titlePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            titlePanel.Margin = ThemeManager.SPad(0, 0, 0, 10);
+            titlePanel.Margin = ThemeManager.SPad(0, 0, 0, 6);
 
             titleLabel = new Label();
             titleLabel.Text = "你想做什么？";
@@ -131,8 +135,8 @@ namespace MCHostSwitcher.UI
             envCard.Dock = DockStyle.Top;
             envCard.AutoSize = true;
             envCard.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            envCard.Margin = ThemeManager.SPad(0, 0, 0, 12);
-            envCard.Padding = ThemeManager.SPad(12, 8, 12, 8);
+            envCard.Margin = ThemeManager.SPad(0, 0, 0, 8);
+            envCard.Padding = ThemeManager.SPad(12, 6, 12, 6);
 
             envFlow = new FlowLayoutPanel();
             envFlow.Dock = DockStyle.Top;
@@ -165,31 +169,63 @@ namespace MCHostSwitcher.UI
             envCard.Controls.Add(envFlow);
             rootLayout.Controls.Add(envCard, 0, 1);
 
-            // 2x2 scenario cards (AutoSize rows so Chinese titles & descriptions never truncate)
             cardsGrid = new TableLayoutPanel();
             cardsGrid.Dock = DockStyle.Top;
             cardsGrid.AutoSize = true;
             cardsGrid.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            cardsGrid.Margin = ThemeManager.SPad(0, 0, 0, 14);
-            cardsGrid.ColumnCount = 2;
-            cardsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
-            cardsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
-            cardsGrid.RowCount = 2;
+            cardsGrid.Margin = ThemeManager.SPad(0,0,0,8);
+            cardsGrid.ColumnCount=3;
+            for (int i=0;i<3;i++) cardsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,33.33f));
+            cardsGrid.RowCount=2;
             cardsGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             cardsGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-
-            CreateScenarioCard(0, WizardScenario.OldHostHandover, "旧房主交接", PillVariant.Info,
-                "我把存档交给朋友，以后连他的服",
-                "先把最新进度同步回角色文件，再把单人地图转成联机地图。", 0, 0);
-            CreateScenarioCard(1, WizardScenario.NewHostTakeover, "新房主接手", PillVariant.Warning,
-                "我收到朋友的存档，接下来由我开服",
-                "解压后先换你当房主，再把旧的联机地图转回单人地图。", 1, 0);
-            CreateScenarioCard(2, WizardScenario.OldGuestMigrate, "老从机迁移", PillVariant.Neutral,
-                "房主换人 / 换了穿透地址，迁移我的联机地图",
-                "保留原来探索的地图和航点，一键挪到新服务器地址下。", 0, 1);
-            CreateScenarioCard(3, WizardScenario.HostSharePackage, "主机分享地图", PillVariant.Success,
-                "我继续当房主，把地图打包发给队友",
-                "不改你自己的存档，直接导出一份标准 xaero\\ 分享包。", 1, 1);
+            CreateScenarioCard(0, WizardScenario.OldHostHandover, "原房主", PillVariant.Info,
+                "我把世界交给朋友", "检查我的进度，定位要发送的世界。", 0,0);
+            CreateScenarioCard(1, WizardScenario.NewHostTakeover, "新房主", PillVariant.Warning,
+                "我接手朋友的世界", "核对当前房主，找回自己的角色和地图。", 1,0);
+            CreateScenarioCard(2, WizardScenario.OldGuestMigrate, "普通队友", PillVariant.Neutral,
+                "我还是普通队友", "只看地址是否改变，必要时搬自己的地图。", 2,0);
+            CreateScenarioCard(3, WizardScenario.HostSharePackage, "可选", PillVariant.Success,
+                "把地图分享给队友", "导出独立副本给队友，不改变房主。", 0,1);
+            cardsGrid.SetColumnSpan(scenarioCards[3],3);
+            var extra=(TableLayoutPanel)scenarioCards[3].Controls[0];
+            extra.ColumnCount=3;
+            extra.ColumnStyles.Clear();
+            extra.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            extra.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            extra.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+            extra.SetCellPosition(scenarioTitles[3],new TableLayoutPanelCellPosition(1,0));
+            extra.SetCellPosition(scenarioDescs[3],new TableLayoutPanelCellPosition(2,0));
+            foreach(Control c in extra.Controls) c.Margin=ThemeManager.SPad(0,2,12,2);
+            scenarioTitles[3].Font=ThemeManager.BodyBoldFont;
+            scenarioCards[3].Padding=ThemeManager.SPad(14,7,14,7);
+            cardsGrid.SizeChanged+=delegate {
+                bool narrow=cardsGrid.Width<ThemeManager.S(640);
+                if(cardsGrid.RowCount!=(narrow?4:2)){
+                    cardsGrid.SuspendLayout();
+                    cardsGrid.RowCount=narrow?4:2;
+                    cardsGrid.RowStyles.Clear();
+                    for(int r=0;r<cardsGrid.RowCount;r++) cardsGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                    for(int k=3;k>=0;k--){
+                        cardsGrid.SetColumnSpan(scenarioCards[k],narrow||k==3?3:1);
+                        cardsGrid.SetCellPosition(scenarioCards[k],new TableLayoutPanelCellPosition(narrow||k==3?0:k,narrow?k:k/3));
+                        if(narrow) scenarioCards[k].Margin=ThemeManager.SPad(0,0,0,k==3?0:6);
+                        else if(k==0) scenarioCards[k].Margin=ThemeManager.SPad(0,0,6,6);
+                        else if(k==1) scenarioCards[k].Margin=ThemeManager.SPad(3,0,3,6);
+                        else if(k==2) scenarioCards[k].Margin=ThemeManager.SPad(6,0,0,6);
+                        else scenarioCards[k].Margin=ThemeManager.SPad(0,0,0,0);
+                    }
+                    cardsGrid.ResumeLayout(true);
+                }
+                for(int k=0;k<3;k++){
+                    int avail=Math.Max(80,scenarioCards[k].ClientSize.Width-scenarioCards[k].Padding.Horizontal-ThemeManager.S(6));
+                    if(scenarioDescs[k].MaximumSize.Width!=avail){
+                        scenarioDescs[k].MaximumSize=new Size(avail,0);
+                        scenarioTitles[k].MaximumSize=new Size(avail,0);
+                    }
+                }
+                cardsGrid.PerformLayout();
+            };
 
             rootLayout.Controls.Add(cardsGrid, 0, 2);
 
@@ -198,8 +234,8 @@ namespace MCHostSwitcher.UI
             stepperCard.Dock = DockStyle.Top;
             stepperCard.AutoSize = true;
             stepperCard.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            stepperCard.Padding = ThemeManager.SPad(18, 14, 18, 14);
-            stepperCard.Margin = ThemeManager.SPad(0, 0, 0, 10);
+            stepperCard.Padding = ThemeManager.SPad(18, 10, 18, 10);
+            stepperCard.Margin = ThemeManager.SPad(0, 0, 0, 6);
 
             TableLayoutPanel stepperLayout = new TableLayoutPanel();
             stepperLayout.Dock = DockStyle.Top;
@@ -229,7 +265,7 @@ namespace MCHostSwitcher.UI
             reminderBanner.Visible = false;
 
             reminderLabel = new Label();
-            reminderLabel.Text = "提醒：解压存档后先用这里换房主，先别进游戏。";
+            reminderLabel.Text = "先别进游戏。若朋友已经替你换好，只需核对账号。";
             reminderLabel.Font = ThemeManager.BodyBoldFont;
             reminderLabel.AutoSize = true;
             reminderLabel.Dock = DockStyle.Top;
@@ -250,15 +286,16 @@ namespace MCHostSwitcher.UI
             serverHintRow.Dock = DockStyle.Top;
             serverHintRow.AutoSize = true;
             serverHintRow.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            serverHintRow.ColumnCount = 2;
+            serverHintRow.ColumnCount = 3;
             serverHintRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            serverHintRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             serverHintRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             serverHintRow.RowCount = 1;
             serverHintRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             serverHintRow.Margin = ThemeManager.SPad(0, 10, 0, 0);
 
             serverHintLabel = new Label();
-            serverHintLabel.Text = "补充：要把本地存档传到独立服开荒？记得先点右边把房主最新进度同步到 playerdata。";
+            serverHintLabel.Text = "交接前请退出游戏并保留原始副本。没有 Xaero 可跳过地图步骤。";
             serverHintLabel.Font = ThemeManager.CaptionFont;
             serverHintLabel.AutoSize = true;
             serverHintLabel.Dock = DockStyle.Fill;
@@ -266,15 +303,30 @@ namespace MCHostSwitcher.UI
             serverHintLabel.Margin = ThemeManager.SPad(0, 0, 10, 0);
             serverHintRow.Controls.Add(serverHintLabel, 0, 0);
 
+            backupHintBtn = new MaterialButton();
+            backupHintBtn.ButtonStyle = MaterialButtonStyle.Outlined;
+            backupHintBtn.Font = ThemeManager.CaptionBoldFont;
+            backupHintBtn.CornerRadius = 15;
+            backupHintBtn.Text = "查看或还原备份";
+            backupHintBtn.FitWidth(118, 12, 30);
+            backupHintBtn.Anchor = AnchorStyles.Right;
+            backupHintBtn.Margin = ThemeManager.SPad(0, 0, 8, 0);
+            backupHintBtn.Click += delegate
+            {
+                EventHandler handler = BackupRequested;
+                if (handler != null) handler(this, EventArgs.Empty);
+            };
+            serverHintRow.Controls.Add(backupHintBtn, 1, 0);
+
             serverHintBtn = new MaterialButton();
             serverHintBtn.ButtonStyle = MaterialButtonStyle.Text;
             serverHintBtn.Font = ThemeManager.CaptionBoldFont;
-            serverHintBtn.Text = "去同步当前房主进度 →";
-            serverHintBtn.FitWidth(140, 12, 30);
+            serverHintBtn.Text = "核对角色 →";
+            serverHintBtn.FitWidth(110, 12, 30);
             serverHintBtn.Anchor = AnchorStyles.Right;
             serverHintBtn.Margin = new Padding(0);
             serverHintBtn.Click += delegate { RaiseNavigate(WizardNavigateEventArgs.ToHost()); };
-            serverHintRow.Controls.Add(serverHintBtn, 1, 0);
+            serverHintRow.Controls.Add(serverHintBtn, 2, 0);
 
             stepperLayout.Controls.Add(serverHintRow, 0, 3);
             stepperCard.Controls.Add(stepperLayout);
@@ -294,11 +346,10 @@ namespace MCHostSwitcher.UI
             card.Interactive = true;
             card.Radius = 12;
             card.Padding = ThemeManager.SPad(14, 12, 14, 12);
-            int rightMargin = col == 0 ? 6 : 0;
-            int leftMargin = col == 1 ? 6 : 0;
-            int bottomMargin = row == 0 ? 6 : 0;
-            int topMargin = row == 1 ? 6 : 0;
-            card.Margin = ThemeManager.SPad(leftMargin, topMargin, rightMargin, bottomMargin);
+            if (row == 0 && col == 0) card.Margin = ThemeManager.SPad(0, 0, 6, 8);
+            else if (row == 0 && col == 1) card.Margin = ThemeManager.SPad(3, 0, 3, 8);
+            else if (row == 0 && col == 2) card.Margin = ThemeManager.SPad(6, 0, 0, 8);
+            else card.Margin = ThemeManager.SPad(0, 0, 0, 0);
 
             TableLayoutPanel inner = new TableLayoutPanel();
             inner.Dock = DockStyle.Top;
@@ -366,6 +417,8 @@ namespace MCHostSwitcher.UI
             for (int i = 0; i < scenarioCards.Length; i++)
             {
                 bool isSel = (i == (int)scenario);
+                scenarioBadges[i].Text=(isSel?"✓ ":"")+new[]{"原房主","新房主","普通队友","可选"}[i];
+                scenarioBadges[i].FitToText(68,10,22);
                 scenarioCards[i].Selected = isSel;
                 Color bg = scenarioCards[i].GetEffectiveFillColor(ThemeManager.Current);
                 Control inner = scenarioCards[i].Controls[0];
@@ -410,6 +463,28 @@ namespace MCHostSwitcher.UI
             assetPill.FitToText(155, 12, 26);
         }
 
+        public void MarkHostCompleted(string badge)
+        {
+            hostStepBadge = badge;
+            RebuildSteps();
+            ApplyTheme(ThemeManager.Current);
+        }
+
+        public void MarkMapCompleted(string badge)
+        {
+            mapStepBadge = badge;
+            RebuildSteps();
+            ApplyTheme(ThemeManager.Current);
+        }
+
+        public void ResetStepStatuses()
+        {
+            hostStepBadge = null;
+            mapStepBadge = null;
+            RebuildSteps();
+            ApplyTheme(ThemeManager.Current);
+        }
+
         private void RebuildSteps()
         {
             stepsContainer.SuspendLayout();
@@ -428,54 +503,54 @@ namespace MCHostSwitcher.UI
             {
                 stepperHeaderLabel.Text = "按这 3 步做完交接：";
                 steps.Add(new StepDef("1",
-                    "先把你的最新房主进度同步到 playerdata，再把 saves\\<世界名>\\ 打包发给朋友。这样你下次以队友身份连他的服时不会回档。",
-                    "去同步进度 →", MaterialButtonStyle.Tonal,
-                    delegate { RaiseNavigate(WizardNavigateEventArgs.ToHost()); }));
+                    "核对自己的进度。认得朋友的 UUID 就直接换给他，否则只准备自己的进度，让朋友接手时再换。",
+                    "去房主交接 →", MaterialButtonStyle.Tonal,
+                    delegate { RaiseNavigate(WizardNavigateEventArgs.ToHost()); }, hostStepBadge));
                 steps.Add(new StepDef("2",
-                    "问朋友要新服务器地址（IP 或域名，带端口也没关系）。世界 ID 不用先连服去查，工具会自动读存档里的 xaeromap.txt。",
-                    null, MaterialButtonStyle.Text, null));
+                    "把整个世界文件夹压缩发给朋友，告诉他是否已换好。保留本地副本，拿到新地址再迁移。",
+                    null, MaterialButtonStyle.Text, null, null));
                 steps.Add(new StepDef("3",
-                    "把你的单人地图转成联机格式。默认「复制输出」，你原来的单人地图不会动，随时能还原。",
-                    "去转换地图 →", MaterialButtonStyle.Filled,
-                    delegate { RaiseNavigate(WizardNavigateEventArgs.ToXaero(ConversionDirection.HostToGuest, ConversionOutputMode.CopyPreserveSource, false)); }));
+                    "把自己的单人地图转成联机地图。默认保留原图，无需发给队友。",
+                    "去迁移地图 →", MaterialButtonStyle.Filled,
+                    delegate { RaiseNavigate(WizardNavigateEventArgs.ToXaero(ConversionDirection.HostToGuest, ConversionOutputMode.CopyPreserveSource, false)); }, mapStepBadge));
             }
             else if (activeScenario == WizardScenario.NewHostTakeover)
             {
                 stepperHeaderLabel.Text = "按这 3 步接手开服：";
                 reminderBanner.Visible = true;
                 steps.Add(new StepDef("1",
-                    "把旧房主发来的存档解压进本整合包的 saves\\ 文件夹，然后选中你自己当新房主（同名正版/离线双号请核对标签）。",
-                    "去替换房主 →", MaterialButtonStyle.Filled,
-                    delegate { RaiseNavigate(WizardNavigateEventArgs.ToHost()); }));
+                    "解压到 saves，核对当前房主的 UUID。已经是自己就跳过，否则选自己的角色接手。",
+                    "核对房主 →", MaterialButtonStyle.Filled,
+                    delegate { RaiseNavigate(WizardNavigateEventArgs.ToHost()); }, hostStepBadge));
                 steps.Add(new StepDef("2",
                     "如果你以前连过朋友的服，把原来的 Multiplayer_* 联机地图转回单人地图，工具会自动清理残留的联机配置和多余航点。",
-                    "去转换地图 →", MaterialButtonStyle.Tonal,
-                    delegate { RaiseNavigate(WizardNavigateEventArgs.ToXaero(ConversionDirection.GuestToHost, ConversionOutputMode.CopyPreserveSource, false)); }));
+                    "去迁移地图 →", MaterialButtonStyle.Tonal,
+                    delegate { RaiseNavigate(WizardNavigateEventArgs.ToXaero(ConversionDirection.GuestToHost, ConversionOutputMode.CopyPreserveSource, false)); }, mapStepBadge));
                 steps.Add(new StepDef("3",
                     "全部改完后再打开 Minecraft 进档，开启局域网联机，让队友连进来就行。",
-                    null, MaterialButtonStyle.Text, null));
+                    null, MaterialButtonStyle.Text, null, null));
             }
             else if (activeScenario == WizardScenario.OldGuestMigrate)
             {
                 stepperHeaderLabel.Text = "按这 2 步迁移你的联机地图：";
                 steps.Add(new StepDef("1",
-                    "关掉游戏，记下新房主给的服务器地址（或新的穿透域名）。",
-                    null, MaterialButtonStyle.Text, null));
+                    "地址对应的目录和世界 ID 没变，无需操作。只是换了地址，再执行下一步。",
+                    null, MaterialButtonStyle.Text, null, null));
                 steps.Add(new StepDef("2",
-                    "选择原来的 Multiplayer_<旧地址> 并填入新地址。目标世界 ID 默认留空沿用原 ID，你以前探过的地图、洞穴和航点都会留着。",
+                    "选择原来的 Multiplayer_<旧地址> 并填入新地址。目标世界 ID 默认留空沿用原 ID，请核对实际目标目录。",
                     "去迁移地图 →", MaterialButtonStyle.Filled,
-                    delegate { RaiseNavigate(WizardNavigateEventArgs.ToXaero(ConversionDirection.GuestToGuest, ConversionOutputMode.CopyPreserveSource, false)); }));
+                    delegate { RaiseNavigate(WizardNavigateEventArgs.ToXaero(ConversionDirection.GuestToGuest, ConversionOutputMode.CopyPreserveSource, false)); }, mapStepBadge));
             }
             else
             {
                 stepperHeaderLabel.Text = "按这 2 步导出地图分享包：";
                 steps.Add(new StepDef("1",
                     "准备一个空文件夹用来放分享包。工具会保留你的原存档不动，并在目标里生成标准 xaero\\ 文件夹和使用说明。",
-                    null, MaterialButtonStyle.Text, null));
+                    null, MaterialButtonStyle.Text, null, null));
                 steps.Add(new StepDef("2",
                     "填入你开服用的地址，勾选需要共享的内容（可选保留自己标的航点或过滤自动死亡点）。想补缺失维度可以打开进阶里的离线生成。",
-                    "去打包分享 →", MaterialButtonStyle.Filled,
-                    delegate { RaiseNavigate(WizardNavigateEventArgs.ToXaero(ConversionDirection.HostToGuest, ConversionOutputMode.CopyPreserveSource, true)); }));
+                    "去导出地图 →", MaterialButtonStyle.Filled,
+                    delegate { RaiseNavigate(WizardNavigateEventArgs.ToXaero(ConversionDirection.HostToGuest, ConversionOutputMode.CopyPreserveSource, true)); }, null));
             }
 
             stepsContainer.RowCount = steps.Count;
@@ -491,17 +566,17 @@ namespace MCHostSwitcher.UI
         private Control BuildStepRow(StepDef step, bool isLast)
         {
             bool hasBtn = !string.IsNullOrEmpty(step.ActionText) && step.OnAction != null;
+            bool hasBadge = !string.IsNullOrEmpty(step.StatusBadge);
             TableLayoutPanel row = new TableLayoutPanel();
             row.Dock = DockStyle.Top;
             row.AutoSize = true;
             row.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            row.ColumnCount = hasBtn ? 3 : 2;
+            int cols = 2 + (hasBadge ? 1 : 0) + (hasBtn ? 1 : 0);
+            row.ColumnCount = cols;
             row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, ThemeManager.S(38)));
             row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            if (hasBtn)
-            {
-                row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            }
+            if (hasBadge) row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            if (hasBtn) row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             row.RowCount = 1;
             row.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             row.Padding = ThemeManager.SPad(0, 4, 0, 4);
@@ -522,6 +597,20 @@ namespace MCHostSwitcher.UI
             desc.Margin = ThemeManager.SPad(4, 2, 12, 2);
             row.Controls.Add(desc, 1, 0);
 
+            int nextCol = 2;
+            if (hasBadge)
+            {
+                StatusPill st = new StatusPill();
+                st.Text = step.StatusBadge;
+                st.Variant = step.StatusBadge.IndexOf("需要", StringComparison.OrdinalIgnoreCase) >= 0
+                    ? PillVariant.Warning
+                    : PillVariant.Success;
+                st.FitToText(62, 10, 22);
+                st.Anchor = AnchorStyles.Right;
+                st.Margin = ThemeManager.SPad(0, 0, hasBtn ? 8 : 0, 0);
+                row.Controls.Add(st, nextCol++, 0);
+            }
+
             if (hasBtn)
             {
                 MaterialButton btn = new MaterialButton();
@@ -532,7 +621,7 @@ namespace MCHostSwitcher.UI
                 btn.Anchor = AnchorStyles.Right;
                 btn.Margin = new Padding(0);
                 btn.Click += delegate { step.OnAction(); };
-                row.Controls.Add(btn, 2, 0);
+                row.Controls.Add(btn, nextCol, 0);
             }
 
             return row;
@@ -592,6 +681,10 @@ namespace MCHostSwitcher.UI
                     {
                         ((MaterialButton)rc).ApplyTheme(palette);
                     }
+                    else if (rc is StatusPill)
+                    {
+                        ((StatusPill)rc).ApplyTheme(palette);
+                    }
                     else
                     {
                         rc.BackColor = sFill;
@@ -609,6 +702,7 @@ namespace MCHostSwitcher.UI
             serverHintRow.BackColor = sFill;
             serverHintLabel.BackColor = sFill;
             serverHintLabel.ForeColor = palette.TextMuted;
+            backupHintBtn.ApplyTheme(palette);
             serverHintBtn.ApplyTheme(palette);
 
             dirPill.ApplyTheme(palette);
@@ -623,14 +717,16 @@ namespace MCHostSwitcher.UI
             public readonly string ActionText;
             public readonly MaterialButtonStyle ActionStyle;
             public readonly Action OnAction;
+            public readonly string StatusBadge;
 
-            public StepDef(string num, string desc, string actionText, MaterialButtonStyle style, Action onAction)
+            public StepDef(string num, string desc, string actionText, MaterialButtonStyle style, Action onAction, string statusBadge)
             {
                 Number = num;
                 Description = desc;
                 ActionText = actionText;
                 ActionStyle = style;
                 OnAction = onAction;
+                StatusBadge = statusBadge;
             }
         }
 

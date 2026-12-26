@@ -41,6 +41,8 @@ namespace MCHostSwitcher.Core
         public bool FilterDeathWaypoints { get; set; }
         public HashSet<string> SelectedOfflineDimensions { get; set; }
 
+        public CancellationToken ScanToken {get;set;}
+        public string PreviewFingerprint { get; set; }
         public ConversionOptions()
         {
             OutputMode = ConversionOutputMode.InPlaceMove;
@@ -76,6 +78,7 @@ namespace MCHostSwitcher.Core
 
     public sealed class ValidationResult
     {
+        public string Fingerprint { get; set; }
         public ValidationResult()
         {
             Errors = new List<string>();
@@ -148,6 +151,13 @@ namespace MCHostSwitcher.Core
     public sealed class XaeroConversionService
     {
         public const int LargeOfflineMcaWarningThreshold = 500;
+        internal static Action<string> OnStep { get; set; }
+
+        private static void FireStep(string step)
+        {
+            Action<string> hook = OnStep;
+            if (hook != null) hook(step);
+        }
 
         private static readonly Regex DimFolderRegex = new Regex(
             @"^DIM(-?[0-9]+)$",
@@ -223,6 +233,12 @@ namespace MCHostSwitcher.Core
 
         public ValidationResult Validate(ConversionOptions options)
         {
+            try { return Inspect(options); }
+            catch(Exception ex) { var failed=new ValidationResult();failed.Errors.Add("预检失败："+ex.Message);return failed; }
+        }
+
+        private ValidationResult Inspect(ConversionOptions options)
+        {
             ValidationResult result = new ValidationResult();
             if (options == null)
             {
@@ -239,13 +255,16 @@ namespace MCHostSwitcher.Core
                 return result;
             }
 
-            string worldSave = Path.Combine(worldMapRoot, options.SaveName ?? string.Empty);
+            if(!BackupPaths.Name(options.SaveName)) { result.Errors.Add("请选择有效源地图。"); return result; }
+            string worldSave = Path.Combine(worldMapRoot, options.SaveName);
             if (string.IsNullOrWhiteSpace(options.SaveName) || !Directory.Exists(worldSave))
             {
                 result.Errors.Add("world-map 中找不到所选存档。");
                 return result;
             }
 
+            BackupPaths.CheckTree(worldSave);
+            if(options.IncludeMinimapWaypoints) BackupPaths.CheckTree(Path.Combine(minimapRoot,options.SaveName));
             bool hasMinimapRoot = Directory.Exists(minimapRoot);
             string minimapSave = Path.Combine(minimapRoot, options.SaveName ?? string.Empty);
             bool hasMinimapSave = hasMinimapRoot && Directory.Exists(minimapSave);
@@ -281,6 +300,7 @@ namespace MCHostSwitcher.Core
                 ValidateGuestToHost(options, worldSave, minimapSave, processMinimap, result);
             }
 
+            if(!result.HasErrors) MapPolicy.Validate(options,result,worldSave,processMinimap ? minimapSave : null);
             return result;
         }
 
@@ -296,6 +316,11 @@ namespace MCHostSwitcher.Core
             result.ExportPackageRoot = null;
             result.IsCustomExport = false;
 
+            if(options.CustomExportXaeroRoot!=null && (!isCopy || string.IsNullOrWhiteSpace(options.CustomExportXaeroRoot) || options.Direction!=ConversionDirection.HostToGuest))
+            {
+                result.Errors.Add("分享请指定新空文件夹，并使用主机转从机。");
+                return;
+            }
             if (!isCopy || string.IsNullOrWhiteSpace(options.CustomExportXaeroRoot))
             {
                 return;
@@ -313,6 +338,13 @@ namespace MCHostSwitcher.Core
                 return;
             }
 
+            if (IsPathSameOrUnder(exportRoot,sourceRoot) || !BackupPaths.Safe(exportRoot) ||
+                !BackupPaths.Name(Path.GetFileName(exportRoot)) ||
+                (Directory.Exists(exportRoot) && Directory.GetFileSystemEntries(exportRoot).Length>0))
+            {
+                result.Errors.Add("请在当前 xaero 目录外选择新的空文件夹。");
+                return;
+            }
             if (File.Exists(exportRoot))
             {
                 result.Errors.Add("导出目录不能是已存在的文件：" + exportRoot);
@@ -370,14 +402,13 @@ namespace MCHostSwitcher.Core
                 : "（仅含 world-map 大地图，不会覆盖你原有的 minimap 路径点）";
             string text =
                 "Xaero 地图分享包使用说明" + contentDesc + "\r\n" +
-                "1. 完全退出 Minecraft 游戏。\r\n" +
-                "2. 将本目录中的 xaero 文件夹复制到你的版本根目录（如 .minecraft\\ 或 .minecraft\\versions\\<整合包名>\\），选择合并/覆盖。\r\n" +
+                "1. 完全退出 Minecraft 游戏，备份原 xaero 并核对地址和世界 ID。\r\n" +
+                "2. 将本目录中的 xaero 文件夹复制到你的版本根目录（如 .minecraft\\ 或 .minecraft\\versions\\<整合包名>\\），同名地图请先另存，覆盖不会融合探索区域。\r\n" +
                 "3. 启动游戏并进入对应服务器/存档即可查看地图。\r\n" +
-                "提示：如果本目录本身就是 xaero 文件夹，请直接把整个 xaero 文件夹复制到版本根目录合并覆盖。\r\n";
+                "提示：如果本目录本身就是 xaero 文件夹，请先备份原地图，核对地址和世界 ID 后再复制。\r\n";
             transaction.WriteFile(readmePath, new UTF8Encoding(false).GetBytes(text));
             result.ExportPackageRoot = validation.ExportPackageRoot;
             result.ExportReadmePath = readmePath;
-            result.Log.Add("已生成导出说明文件：" + readmePath);
         }
 
         private static bool IsPathSameOrUnder(string candidate, string baseDir)
@@ -506,7 +537,7 @@ namespace MCHostSwitcher.Core
             foreach (string dimension in dimensions)
             {
                 string dimensionName = Path.GetFileName(dimension);
-                if (Directory.Exists(Path.Combine(dimension, "cm$converted")))
+                if (MapPolicy.HasNative(dimension,result,options.ScanToken))
                 {
                     result.ConvertedDimensions.Add(dimensionName);
                     continue;
@@ -707,7 +738,7 @@ namespace MCHostSwitcher.Core
                             result.FilteredDeathWaypointCount += CountDeathWaypointsInFile(waypoints);
                         }
                     }
-                    if (!isCopy && IsSignedInteger(effectiveWorldId) && File.Exists(targetWaypoints))
+                    if (IsSignedInteger(effectiveWorldId) && File.Exists(targetWaypoints))
                     {
                         result.Errors.Add("minimap/" + mmDimName + " 已存在 mw$" + effectiveWorldId + "_1.txt。");
                     }
@@ -897,7 +928,7 @@ namespace MCHostSwitcher.Core
                             (isCopy ? "，复制输出时将忽略而不写入目标存档（源目录不动）。" : "，转换时将移入备份而不混入目标存档。"));
                     }
 
-                    if (!isCopy && File.Exists(Path.Combine(dimension, "waypoints.txt")))
+                    if (File.Exists(Path.Combine(dimension, "waypoints.txt")))
                     {
                         result.Errors.Add("minimap/" + mmDimName + " 已存在 waypoints.txt。");
                     }
@@ -946,12 +977,9 @@ namespace MCHostSwitcher.Core
                 ? (result.IsCustomExport ? "复制并导出到指定目录（源目录零改动）" : "复制输出（保留源存档不动）")
                 : "原地迁移（移动并改名）"));
 
-            if (!result.IsCustomExport &&
-                string.Equals(targetSaveName, options.SaveName, StringComparison.OrdinalIgnoreCase))
-            {
-                result.Errors.Add("目标联机地址不能与当前源存档相同。");
-            }
-            else if (IsSafeFolderSuffix(cleanedSuffix))
+            bool sameTargetDir = !result.IsCustomExport &&
+                string.Equals(targetSaveName, options.SaveName, StringComparison.OrdinalIgnoreCase);
+            if (!sameTargetDir && IsSafeFolderSuffix(cleanedSuffix))
             {
                 bool targetWmExists = Directory.Exists(Path.Combine(outputWorldMapRoot, targetSaveName));
                 bool targetMmExists = processMinimap && Directory.Exists(Path.Combine(outputMinimapRoot, targetSaveName));
@@ -1060,6 +1088,18 @@ namespace MCHostSwitcher.Core
                 }
             }
 
+            if (sameTargetDir)
+            {
+                if (worldIdChanged)
+                {
+                    result.Errors.Add("目标目录与源目录相同（" + targetSaveName + "）但世界 ID 不同，不允许把源直接覆盖为目标，请人工核对。");
+                }
+                else
+                {
+                    result.Errors.Add("新地址规范化后目录与原目录相同（" + targetSaveName + "）且世界 ID 未变，无需搬迁地图。");
+                }
+            }
+
             if (processMinimap && !string.IsNullOrEmpty(detectedId))
             {
                 string exactPrefix = "mw$" + detectedId + "_";
@@ -1079,7 +1119,7 @@ namespace MCHostSwitcher.Core
                         {
                             result.FilteredDeathWaypointCount += CountDeathWaypointsInFile(file);
                         }
-                        if (worldIdChanged && !isCopy)
+                        if (worldIdChanged)
                         {
                             string suffix = fn.Substring(exactPrefix.Length);
                             string newFn = newPrefix + suffix;
@@ -1155,23 +1195,36 @@ namespace MCHostSwitcher.Core
             {
                 label = "guest-to-host";
             }
-            string backupRootParent = validation.IsCustomExport
-                ? validation.EffectiveOutputXaeroRoot
-                : options.XaeroRoot;
-            string backupPath = CreateBackupDirectoryInRoot(backupRootParent, label);
-            string copyStagingRoot = Path.Combine(
-                validation.EffectiveOutputXaeroRoot,
-                "._xcs_" + Guid.NewGuid().ToString("N").Substring(0, 6));
-            result.BackupPath = backupPath;
+            string backupPath = null;
+            string copyStagingRoot = Path.Combine(validation.EffectiveOutputXaeroRoot, "._xcs_" + Guid.NewGuid().ToString("N").Substring(0, 10));
             result.OutputMode = options.OutputMode;
             result.OutputXaeroRoot = validation.EffectiveOutputXaeroRoot;
             result.ExportPackageRoot = validation.ExportPackageRoot;
             result.TargetSaveName = validation.TargetSaveName;
             result.IsCustomExport = validation.IsCustomExport;
             FileTransaction transaction = new FileTransaction();
-
+            MapBackup backup = null;
+            string package = validation.ExportPackageRoot;
             try
             {
+                if(validation.IsCustomExport)
+                {
+                    string parent=Path.GetDirectoryName(package);
+                    copyStagingRoot=Path.Combine(parent,"._xcs_"+Guid.NewGuid().ToString("N").Substring(0,10));
+                    validation.ExportPackageRoot=Path.Combine(copyStagingRoot,"package");
+                    validation.EffectiveOutputXaeroRoot=string.Equals(Path.GetFileName(package),"xaero",StringComparison.OrdinalIgnoreCase)
+                        ? validation.ExportPackageRoot : Path.Combine(validation.ExportPackageRoot,"xaero");
+                    backupPath=copyStagingRoot;
+                }
+                else
+                {
+                    backupPath=CreateBackupDirectoryInRoot(options.XaeroRoot,label);
+                    result.BackupPath=backupPath;
+                    backup=new MapBackup(backupPath,options,validation);
+                    transaction.Journal=backup;
+                    transaction.BackupFolder=backupPath;
+                }
+                cancellationToken.ThrowIfCancellationRequested();
                 if (options.Direction == ConversionDirection.GuestToHost)
                 {
                     if (options.OutputMode == ConversionOutputMode.CopyPreserveSource)
@@ -1206,44 +1259,61 @@ namespace MCHostSwitcher.Core
                     }
                 }
 
-                WriteLog(backupPath, result.Log);
-                result.Success = true;
-                Report(progress, result.Log, "转换完成。");
-                return result;
-            }
-            catch (OperationCanceledException)
-            {
-                result.Cancelled = true;
-                result.Log.Add("用户已取消转换。");
-                TryDeleteDirectory(Path.Combine(backupPath, "_offline_staging"));
+                cancellationToken.ThrowIfCancellationRequested();
+                Report(progress,result.Log,"正在核对转换结果…");
+                FireStep("before-complete");
+                if(validation.IsCustomExport)
+                {
+                    MapPolicy.CheckPackage(validation.ExportPackageRoot, options.XaeroRoot, options.IncludeMinimapWaypoints);
+                    if (Directory.Exists(package))
+                    {
+                        if(Directory.GetFileSystemEntries(package).Length!=0) throw new IOException("导出目录已被占用。");
+                        foreach (string subDir in Directory.GetDirectories(validation.ExportPackageRoot))
+                        {
+                            transaction.MoveDirectory(subDir, Path.Combine(package, Path.GetFileName(subDir)));
+                        }
+                        foreach (string file in Directory.GetFiles(validation.ExportPackageRoot))
+                        {
+                            transaction.MoveFile(file, Path.Combine(package, Path.GetFileName(file)));
+                        }
+                    }
+                    else
+                    {
+                        transaction.MoveDirectory(validation.ExportPackageRoot,package);
+                    }
+                    result.ExportPackageRoot=package;
+                    result.ExportReadmePath=Path.Combine(package,"使用说明.txt");
+                    result.Log.Add("已生成导出说明文件：" + result.ExportReadmePath);
+                }
+                else
+                {
+                    WriteLog(backupPath,result.Log);
+                    backup.Complete();
+                }
+                result.Success=true;
+                result.Log.Add("转换完成。");
                 TryDeleteDirectory(copyStagingRoot);
-                try
-                {
-                    transaction.Rollback();
-                    result.Log.Add("已清理临时文件并回滚本次文件操作。");
-                }
-                catch (Exception rollbackError)
-                {
-                    result.Log.Add("取消回滚未完整完成：" + rollbackError.Message);
-                }
-                WriteLog(backupPath, result.Log);
                 return result;
             }
             catch (Exception ex)
             {
-                result.Log.Add("转换失败：" + ex.Message);
-                TryDeleteDirectory(Path.Combine(backupPath, "_offline_staging"));
-                TryDeleteDirectory(copyStagingRoot);
+                result.Cancelled=ex is OperationCanceledException;
+                result.Log.Add(result.Cancelled ? "用户已取消转换。" : "转换失败："+ex.Message);
                 try
                 {
                     transaction.Rollback();
-                    result.Log.Add("已回滚本次文件操作。");
+                    if(backup!=null)
+                    {
+                        backup.Status("RolledBack");
+                        TryDeleteDirectory(Path.Combine(backupPath,"_offline_staging"));
+                    }
+                    TryDeleteDirectory(copyStagingRoot);
+                    result.Log.Add("已回滚本次操作。");
                 }
-                catch (Exception rollbackError)
+                catch(Exception undo)
                 {
-                    result.Log.Add("自动回滚未完整完成：" + rollbackError.Message);
+                    result.Log.Add("还需恢复，请保留文件："+backupPath+"，"+undo.Message);
                 }
-                WriteLog(backupPath, result.Log);
                 return result;
             }
         }
@@ -1430,18 +1500,6 @@ namespace MCHostSwitcher.Core
             Report(progress, result.Log, "正在复制并转换地图到暂存区（源存档保持只读零改动）...");
             Directory.CreateDirectory(stagingWorld);
 
-            List<string> manifest = new List<string>();
-            manifest.Add("Type=XaeroHostToGuest");
-            manifest.Add("OutputMode=Copy");
-            manifest.Add("IsCustomExport=" + (validation.IsCustomExport ? "1" : "0"));
-            manifest.Add("Timestamp=" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
-            manifest.Add("XaeroRoot=" + options.XaeroRoot);
-            manifest.Add("OutputXaeroRoot=" + outputXaeroRoot);
-            manifest.Add("SourceSave=" + options.SaveName);
-            manifest.Add("TargetSave=" + targetSaveName);
-            manifest.Add("WorldId=" + effectiveWorldId);
-            manifest.Add("HasMinimap=" + (hasMinimapSave ? "1" : "0"));
-            manifest.Add("FilterDeathWaypoints=" + (filterDeath ? "1" : "0"));
 
             List<string> convertedWmDims = new List<string>();
             foreach (string dimension in dimensions)
@@ -1451,7 +1509,6 @@ namespace MCHostSwitcher.Core
 
                 if (incompleteDimensions.Contains(dimensionName))
                 {
-                    manifest.Add("SkippedDim=" + dimensionName);
                     result.Log.Add("已跳过缺少 cm$converted 的大地图维度：" + dimensionName + "（源目录未动，minimap 航点将完整复制）");
                     continue;
                 }
@@ -1466,7 +1523,6 @@ namespace MCHostSwitcher.Core
                         : 0;
                     if (zipCount <= 0)
                     {
-                        manifest.Add("SkippedDim=" + dimensionName);
                         result.Log.Add("离线扫描未从 " + dimensionName + " 得到有效区块，已跳过大地图维度（航点保留）。");
                         continue;
                     }
@@ -1475,7 +1531,7 @@ namespace MCHostSwitcher.Core
                     Directory.Move(Path.Combine(stagingOfflineRoot, dimensionName), dstMw);
                     CopyDirectoryIfPresent(Path.Combine(dimension, "cache"), Path.Combine(dstMw, "cache"), dimensionName, cancellationToken, copyTick);
                     CopyDirectoryIfPresent(Path.Combine(dimension, "cache_1"), Path.Combine(dstMw, "cache_1"), dimensionName, cancellationToken, copyTick);
-                    CopyDirectoryIfPresent(Path.Combine(dimension, "caves"), Path.Combine(dstMw, "caves"), dimensionName, cancellationToken, copyTick);
+                    MapPolicy.Caves(Path.Combine(dimension,"caves"),Path.Combine(dstMw,"caves"),null,null,cancellationToken,copyTick);
                     CopyFileIfPresent(Path.Combine(dimension, ".lock"), Path.Combine(dstMw, ".lock"), dimensionName, cancellationToken, copyTick);
 
                     string srcDimCfg = Path.Combine(dimension, "dimension_config.txt");
@@ -1492,12 +1548,10 @@ namespace MCHostSwitcher.Core
                         defaultCfg.Lines.Add("caveModeType:1");
                         defaultCfg.Lines.Add("dimensionTypeId:" + offlinePlan.DimensionTypeId);
                         defaultCfg.Write(dstDimCfg);
-                        manifest.Add("CreatedDimensionConfig=" + dimensionName);
                     }
 
                     convertedWmDims.Add(dimensionName);
                     result.OfflineGeneratedDimensions.Add(dimensionName);
-                    manifest.Add("OfflineGeneratedDim=" + dimensionName);
                     continue;
                 }
 
@@ -1506,7 +1560,7 @@ namespace MCHostSwitcher.Core
                 CopyDirectoryRecursive(Path.Combine(dimension, "cm$converted"), dstMw, dimensionName, cancellationToken, copyTick);
                 CopyDirectoryIfPresent(Path.Combine(dimension, "cache"), Path.Combine(dstMw, "cache"), dimensionName, cancellationToken, copyTick);
                 CopyDirectoryIfPresent(Path.Combine(dimension, "cache_1"), Path.Combine(dstMw, "cache_1"), dimensionName, cancellationToken, copyTick);
-                CopyDirectoryIfPresent(Path.Combine(dimension, "caves"), Path.Combine(dstMw, "caves"), dimensionName, cancellationToken, copyTick);
+                MapPolicy.Caves(Path.Combine(dimension,"caves"),Path.Combine(dstMw,"caves"),null,null,cancellationToken,copyTick);
                 CopyFileIfPresent(Path.Combine(dimension, ".lock"), Path.Combine(dstMw, ".lock"), dimensionName, cancellationToken, copyTick);
 
                 string nativeCfgPath = Path.Combine(dimension, "dimension_config.txt");
@@ -1515,7 +1569,6 @@ namespace MCHostSwitcher.Core
                 nativeCfg.Write(Path.Combine(dstDim, "dimension_config.txt"));
 
                 convertedWmDims.Add(dimensionName);
-                manifest.Add("ConvertedDim=" + dimensionName);
             }
 
             if (convertedWmDims.Count == 0)
@@ -1570,16 +1623,15 @@ namespace MCHostSwitcher.Core
                                 File.Copy(file, destPath, true);
                             }
                             mmConnDimSet.Add(mmDimName);
-                            manifest.Add("MinimapWaypoint=" + mmDimName + "|waypoints.txt|" + destFileName);
                             copyTick("minimap/" + mmDimName, destFileName);
                         }
-                        else
+                        else if (!validation.IsCustomExport)
                         {
-                            File.Copy(file, Path.Combine(dstMmDim, fn), true);
+                            File.Copy(file, Path.Combine(dstMmDim, fn), false);
                             copyTick("minimap/" + mmDimName, fn);
                         }
                     }
-                    foreach (string subDir in Directory.GetDirectories(dimension))
+                    if (!validation.IsCustomExport) foreach (string subDir in Directory.GetDirectories(dimension))
                     {
                         CopyDirectoryRecursive(subDir, Path.Combine(dstMmDim, Path.GetFileName(subDir)),
                             "minimap/" + mmDimName, cancellationToken, copyTick);
@@ -1622,16 +1674,15 @@ namespace MCHostSwitcher.Core
             cancellationToken.ThrowIfCancellationRequested();
 
             // Phase 3: Atomic commit to target directory
+            FireStep("before-commit");
             if (options.ReplaceExistingTarget && Directory.Exists(targetWorld))
             {
                 Report(progress, result.Log, "正在备份目标位置原有目录：" + targetSaveName + "...");
                 transaction.MoveDirectory(targetWorld, Path.Combine(backupPath, "replaced-target", "world-map", targetSaveName));
-                manifest.Add("ReplacedWorldTarget=1");
             }
             if (options.ReplaceExistingTarget && hasMinimapSave && Directory.Exists(targetMinimap))
             {
                 transaction.MoveDirectory(targetMinimap, Path.Combine(backupPath, "replaced-target", "minimap", targetSaveName));
-                manifest.Add("ReplacedMinimapTarget=1");
             }
 
             Report(progress, result.Log, "正在提交输出目录...");
@@ -1640,18 +1691,16 @@ namespace MCHostSwitcher.Core
             {
                 transaction.MoveDirectory(stagingMinimap, targetMinimap);
             }
-            TryDeleteDirectory(stagingRoot);
+            FireStep("after-commit");
+
 
             WriteCustomExportReadme(transaction, validation, hasMinimapSave, result);
 
-            File.WriteAllLines(
-                Path.Combine(backupPath, "backup_manifest.txt"),
-                manifest.ToArray(),
-                new UTF8Encoding(false));
+
 
             if (validation.IsCustomExport)
             {
-                Report(progress, result.Log, "已导出至：" + validation.ExportPackageRoot + "（含标准 xaero\\ 与 使用说明.txt，源存档未作任何修改）。");
+                Report(progress, result.Log, "已导出至：" + result.ExportPackageRoot + "（含标准 xaero\\ 与 使用说明.txt，源存档未作任何修改）。");
             }
             else
             {
@@ -1710,18 +1759,6 @@ namespace MCHostSwitcher.Core
             Report(progress, result.Log, "正在复制并转换为单人主机结构（源联机存档保持只读零改动）...");
             Directory.CreateDirectory(stagingWorld);
 
-            List<string> manifest = new List<string>();
-            manifest.Add("Type=XaeroGuestToHost");
-            manifest.Add("OutputMode=Copy");
-            manifest.Add("IsCustomExport=" + (validation.IsCustomExport ? "1" : "0"));
-            manifest.Add("Timestamp=" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
-            manifest.Add("XaeroRoot=" + options.XaeroRoot);
-            manifest.Add("OutputXaeroRoot=" + outputXaeroRoot);
-            manifest.Add("SourceSave=" + options.SaveName);
-            manifest.Add("TargetSave=" + targetName);
-            manifest.Add("WorldId=" + worldId);
-            manifest.Add("HasMinimap=" + (hasMinimapSave ? "1" : "0"));
-            manifest.Add("FilterDeathWaypoints=" + (filterDeath ? "1" : "0"));
 
             foreach (string dimension in dimensions)
             {
@@ -1739,13 +1776,12 @@ namespace MCHostSwitcher.Core
                 Directory.CreateDirectory(dstDim);
                 CopyDirectoryIfPresent(Path.Combine(worldFolder, "cache"), Path.Combine(dstDim, "cache"), dimensionName, cancellationToken, copyTick);
                 CopyDirectoryIfPresent(Path.Combine(worldFolder, "cache_1"), Path.Combine(dstDim, "cache_1"), dimensionName, cancellationToken, copyTick);
-                CopyDirectoryIfPresent(Path.Combine(worldFolder, "caves"), Path.Combine(dstDim, "caves"), dimensionName, cancellationToken, copyTick);
+                MapPolicy.Caves(Path.Combine(worldFolder,"caves"),Path.Combine(dstDim,"caves"),null,null,cancellationToken,copyTick);
                 CopyFileIfPresent(Path.Combine(worldFolder, ".lock"), Path.Combine(dstDim, ".lock"), dimensionName, cancellationToken, copyTick);
 
                 TextConfig dimCfg = TextConfig.Read(Path.Combine(dimension, "dimension_config.txt"));
                 dimCfg.RemoveLinesStartingWith("MWName:mw$" + worldId + ":");
                 dimCfg.Write(Path.Combine(dstDim, "dimension_config.txt"));
-                manifest.Add("ConvertedDim=" + dimensionName);
             }
 
             TextConfig serverConfig = TextConfig.Read(Path.Combine(sourceWorld, "server_config.txt"));
@@ -1782,9 +1818,8 @@ namespace MCHostSwitcher.Core
                                 }
                                 else
                                 {
-                                    File.Copy(file, destWp, true);
+                                    File.Copy(file, destWp, false);
                                 }
-                                manifest.Add("MinimapWaypoint=" + mmDimName + "|" + fn + "|waypoints.txt");
                                 copyTick("minimap/" + mmDimName, "waypoints.txt");
                             }
                             else
@@ -1794,7 +1829,7 @@ namespace MCHostSwitcher.Core
                         }
                         else
                         {
-                            File.Copy(file, Path.Combine(dstMmDim, fn), true);
+                            File.Copy(file, Path.Combine(dstMmDim, fn), false);
                             copyTick("minimap/" + mmDimName, fn);
                         }
                     }
@@ -1820,15 +1855,14 @@ namespace MCHostSwitcher.Core
 
             cancellationToken.ThrowIfCancellationRequested();
 
+            FireStep("before-commit");
             if (options.ReplaceExistingTarget && Directory.Exists(targetWorld))
             {
                 transaction.MoveDirectory(targetWorld, Path.Combine(backupPath, "replaced-target", "world-map", targetName));
-                manifest.Add("ReplacedWorldTarget=1");
             }
             if (options.ReplaceExistingTarget && hasMinimapSave && Directory.Exists(targetMinimap))
             {
                 transaction.MoveDirectory(targetMinimap, Path.Combine(backupPath, "replaced-target", "minimap", targetName));
-                manifest.Add("ReplacedMinimapTarget=1");
             }
 
             Report(progress, result.Log, "正在提交输出目录...");
@@ -1837,14 +1871,12 @@ namespace MCHostSwitcher.Core
             {
                 transaction.MoveDirectory(stagingMinimap, targetMinimap);
             }
-            TryDeleteDirectory(stagingRoot);
+            FireStep("after-commit");
+
 
             WriteCustomExportReadme(transaction, validation, hasMinimapSave, result);
 
-            File.WriteAllLines(
-                Path.Combine(backupPath, "backup_manifest.txt"),
-                manifest.ToArray(),
-                new UTF8Encoding(false));
+
 
             Report(progress, result.Log, "从机转主机复制输出完成（源联机存档保持完好）。");
         }
@@ -1903,21 +1935,6 @@ namespace MCHostSwitcher.Core
             Report(progress, result.Log, "正在复制并迁移从机联机地图（源目录保持只读零改动）...");
             Directory.CreateDirectory(stagingWorld);
 
-            List<string> manifest = new List<string>();
-            manifest.Add("Type=XaeroGuestToGuest");
-            manifest.Add("OutputMode=Copy");
-            manifest.Add("IsCustomExport=" + (validation.IsCustomExport ? "1" : "0"));
-            manifest.Add("Timestamp=" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
-            manifest.Add("XaeroRoot=" + options.XaeroRoot);
-            manifest.Add("OutputXaeroRoot=" + outputXaeroRoot);
-            manifest.Add("SourceSave=" + options.SaveName);
-            manifest.Add("TargetSave=" + targetName);
-            manifest.Add("SourceWorldId=" + sourceWorldId);
-            manifest.Add("TargetWorldId=" + targetWorldId);
-            manifest.Add("WorldId=" + targetWorldId);
-            manifest.Add("WorldIdChanged=" + (worldIdChanged ? "1" : "0"));
-            manifest.Add("HasMinimap=" + (hasMinimapSave ? "1" : "0"));
-            manifest.Add("FilterDeathWaypoints=" + (filterDeath ? "1" : "0"));
 
             foreach (string dimension in dimensions)
             {
@@ -1948,13 +1965,12 @@ namespace MCHostSwitcher.Core
                     }
                     else
                     {
-                        File.Copy(file, dstFile, true);
+                        File.Copy(file, dstFile, false);
                     }
                     copyTick(dimensionName, fn);
                 }
                 if (worldIdChanged && Directory.Exists(Path.Combine(dimension, oldMwName)))
                 {
-                    manifest.Add("RenamedDim=" + dimensionName);
                 }
             }
 
@@ -2000,11 +2016,10 @@ namespace MCHostSwitcher.Core
                         }
                         else
                         {
-                            File.Copy(file, dstPath, true);
+                            File.Copy(file, dstPath, false);
                         }
                         if (isMatch)
                         {
-                            manifest.Add("MinimapWaypoint=" + mmDimName + "|" + fn + "|" + dstFn);
                         }
                         copyTick("minimap/" + mmDimName, dstFn);
                     }
@@ -2033,15 +2048,14 @@ namespace MCHostSwitcher.Core
 
             cancellationToken.ThrowIfCancellationRequested();
 
+            FireStep("before-commit");
             if (options.ReplaceExistingTarget && Directory.Exists(targetWorld))
             {
                 transaction.MoveDirectory(targetWorld, Path.Combine(backupPath, "replaced-target", "world-map", targetName));
-                manifest.Add("ReplacedWorldTarget=1");
             }
             if (options.ReplaceExistingTarget && hasMinimapSave && Directory.Exists(targetMinimap))
             {
                 transaction.MoveDirectory(targetMinimap, Path.Combine(backupPath, "replaced-target", "minimap", targetName));
-                manifest.Add("ReplacedMinimapTarget=1");
             }
 
             Report(progress, result.Log, "正在提交输出目录...");
@@ -2050,18 +2064,16 @@ namespace MCHostSwitcher.Core
             {
                 transaction.MoveDirectory(stagingMinimap, targetMinimap);
             }
-            TryDeleteDirectory(stagingRoot);
+            FireStep("after-commit");
+
 
             WriteCustomExportReadme(transaction, validation, hasMinimapSave, result);
 
-            File.WriteAllLines(
-                Path.Combine(backupPath, "backup_manifest.txt"),
-                manifest.ToArray(),
-                new UTF8Encoding(false));
+
 
             if (validation.IsCustomExport)
             {
-                Report(progress, result.Log, "已导出至：" + validation.ExportPackageRoot + "（含标准 xaero\\ 与 使用说明.txt，源存档未作任何修改）。");
+                Report(progress, result.Log, "已导出至：" + result.ExportPackageRoot + "（含标准 xaero\\ 与 使用说明.txt，源存档未作任何修改）。");
             }
             else
             {
@@ -2110,16 +2122,6 @@ namespace MCHostSwitcher.Core
 
             // Phase 2: Backup & atomic FileTransaction commit
             Report(progress, result.Log, "正在备份配置与航点文件...");
-            List<string> manifest = new List<string>();
-            manifest.Add("Type=XaeroHostToGuest");
-            manifest.Add("OutputMode=InPlace");
-            manifest.Add("Timestamp=" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
-            manifest.Add("XaeroRoot=" + options.XaeroRoot);
-            manifest.Add("SourceSave=" + options.SaveName);
-            manifest.Add("TargetSave=" + targetSaveName);
-            manifest.Add("WorldId=" + effectiveWorldId);
-            manifest.Add("HasMinimap=" + (hasMinimapSave ? "1" : "0"));
-            manifest.Add("FilterDeathWaypoints=" + (filterDeath ? "1" : "0"));
 
             BackupFile(options.XaeroRoot, backupPath, Path.Combine(sourceWorld, "server_config.txt"));
             foreach (string dimension in Directory.GetDirectories(sourceWorld))
@@ -2153,7 +2155,6 @@ namespace MCHostSwitcher.Core
                 if (incompleteDimensions.Contains(dimensionName))
                 {
                     MoveDirectoryToBackup(options.XaeroRoot, backupPath, transaction, dimension);
-                    manifest.Add("IncompleteDim=" + dimensionName);
                     result.Log.Add("已备份并跳过缺少 cm$converted 的大地图维度：" + dimensionName + "（minimap 航点已保留）");
                     continue;
                 }
@@ -2169,16 +2170,17 @@ namespace MCHostSwitcher.Core
                     {
                         TryDeleteDirectory(stagingDimDir);
                         MoveDirectoryToBackup(options.XaeroRoot, backupPath, transaction, dimension);
-                        manifest.Add("IncompleteDim=" + dimensionName);
                         result.Log.Add("离线扫描未从 " + dimensionName + " 得到有效区块，已跳过大地图维度（航点保留）。");
                         continue;
                     }
 
                     string offlineWorldFolder = Path.Combine(dimension, "mw$" + effectiveWorldId);
+                    if (Directory.Exists(Path.Combine(dimension,"cm$converted")))
+                        MoveDirectoryToBackup(options.XaeroRoot,backupPath,transaction,Path.Combine(dimension,"cm$converted"));
                     transaction.MoveDirectory(stagingDimDir, offlineWorldFolder);
                     MoveDirectoryIfPresent(transaction, dimension, offlineWorldFolder, "cache");
                     MoveDirectoryIfPresent(transaction, dimension, offlineWorldFolder, "cache_1");
-                    MoveDirectoryIfPresent(transaction, dimension, offlineWorldFolder, "caves");
+                    MapPolicy.Caves(Path.Combine(dimension,"caves"),Path.Combine(offlineWorldFolder,"caves"),transaction,Path.Combine(backupPath,"world-map",options.SaveName,dimensionName,"caves"),cancellationToken,null);
                     MoveFileIfPresent(
                         transaction,
                         Path.Combine(dimension, ".lock"),
@@ -2197,12 +2199,10 @@ namespace MCHostSwitcher.Core
                         defaultCfg.Lines.Add("caveModeType:1");
                         defaultCfg.Lines.Add("dimensionTypeId:" + offlinePlan.DimensionTypeId);
                         transaction.WriteFile(dimCfgPath, defaultCfg.ToBytes());
-                        manifest.Add("CreatedDimensionConfig=" + dimensionName);
                     }
 
                     convertedWmDims.Add(dimensionName);
                     result.OfflineGeneratedDimensions.Add(dimensionName);
-                    manifest.Add("OfflineGeneratedDim=" + dimensionName);
                     continue;
                 }
 
@@ -2211,7 +2211,7 @@ namespace MCHostSwitcher.Core
 
                 MoveDirectoryIfPresent(transaction, dimension, worldFolder, "cache");
                 MoveDirectoryIfPresent(transaction, dimension, worldFolder, "cache_1");
-                MoveDirectoryIfPresent(transaction, dimension, worldFolder, "caves");
+                MapPolicy.Caves(Path.Combine(dimension,"caves"),Path.Combine(worldFolder,"caves"),transaction,Path.Combine(backupPath,"world-map",options.SaveName,dimensionName,"caves"),cancellationToken,null);
                 MoveFileIfPresent(
                     transaction,
                     Path.Combine(dimension, ".lock"),
@@ -2223,10 +2223,9 @@ namespace MCHostSwitcher.Core
                 transaction.WriteFile(dimensionConfigPath, dimensionConfig.ToBytes());
 
                 convertedWmDims.Add(dimensionName);
-                manifest.Add("ConvertedDim=" + dimensionName);
             }
 
-            TryDeleteDirectory(stagingRoot);
+
 
             if (convertedWmDims.Count == 0)
             {
@@ -2277,7 +2276,6 @@ namespace MCHostSwitcher.Core
                             }
                         }
                         mmConnDimSet.Add(mmDimName);
-                        manifest.Add("MinimapWaypoint=" + mmDimName + "|waypoints.txt|" + destFileName);
                     }
                 }
 
@@ -2303,7 +2301,6 @@ namespace MCHostSwitcher.Core
                     mmConfig.Lines.Add(string.Empty);
                     mmConfig.Lines.Add("//other config options");
                     mmConfig.Lines.Add("ignoreHeightmaps:false");
-                    manifest.Add("CreatedMinimapConfig=1");
                 }
 
                 mmConfig.RemoveLinesStartingWithAny("defaultMultiworldId:", "connection:");
@@ -2315,18 +2312,17 @@ namespace MCHostSwitcher.Core
             }
 
             // 3. 若勾选了替换已有联机空档，先把目标移入备份
+            FireStep("before-commit");
             if (options.ReplaceExistingTarget && Directory.Exists(targetWorld))
             {
                 Report(progress, result.Log, "正在备份已有联机空档：" + targetSaveName + "...");
                 string replacedWm = Path.Combine(backupPath, "replaced-target", "world-map", targetSaveName);
                 transaction.MoveDirectory(targetWorld, replacedWm);
-                manifest.Add("ReplacedWorldTarget=1");
             }
             if (options.ReplaceExistingTarget && hasMinimapSave && Directory.Exists(targetMinimap))
             {
                 string replacedMm = Path.Combine(backupPath, "replaced-target", "minimap", targetSaveName);
                 transaction.MoveDirectory(targetMinimap, replacedMm);
-                manifest.Add("ReplacedMinimapTarget=1");
             }
 
             // 4. 重命名源目录为目标目录
@@ -2336,11 +2332,9 @@ namespace MCHostSwitcher.Core
             {
                 transaction.MoveDirectory(sourceMinimap, targetMinimap);
             }
+            FireStep("after-commit");
 
-            File.WriteAllLines(
-                Path.Combine(backupPath, "backup_manifest.txt"),
-                manifest.ToArray(),
-                new UTF8Encoding(false));
+
             Report(progress, result.Log, "主机转从机完成。");
         }
 
@@ -2363,15 +2357,6 @@ namespace MCHostSwitcher.Core
             string targetWorld = Path.Combine(worldMapRoot, targetName);
             string targetMinimap = Path.Combine(minimapRoot, targetName);
 
-            List<string> manifest = new List<string>();
-            manifest.Add("Type=XaeroGuestToHost");
-            manifest.Add("Timestamp=" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
-            manifest.Add("XaeroRoot=" + options.XaeroRoot);
-            manifest.Add("SourceSave=" + options.SaveName);
-            manifest.Add("TargetSave=" + targetName);
-            manifest.Add("WorldId=" + worldId);
-            manifest.Add("HasMinimap=" + (hasMinimapSave ? "1" : "0"));
-            manifest.Add("FilterDeathWaypoints=" + (filterDeath ? "1" : "0"));
 
             Report(progress, result.Log, "正在备份配置、航点与 zip 数据...");
             BackupFile(options.XaeroRoot, backupPath, Path.Combine(sourceWorld, "server_config.txt"));
@@ -2408,17 +2393,15 @@ namespace MCHostSwitcher.Core
                     continue;
                 }
                 string worldFolder = worldFolders[0];
-                manifest.Add("ConvertedDim=" + dimensionName);
                 Report(progress, result.Log, "正在转换维度 " + dimensionName +
                     " (" + current + "/" + dimensions.Length + ")...");
 
-                foreach (string zip in Directory.GetFiles(worldFolder, "*.zip", SearchOption.AllDirectories))
+                foreach (string zip in MapPolicy.Regions(worldFolder))
                 {
                     string relative = zip.Substring(options.XaeroRoot.Length)
                         .TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
                     string backupDestination = Path.Combine(backupPath, relative);
                     transaction.MoveFile(zip, backupDestination);
-                    manifest.Add("MovedZip=" + relative);
                 }
 
                 MoveDirectoryToParent(transaction, dimension, worldFolder, "cache");
@@ -2474,7 +2457,6 @@ namespace MCHostSwitcher.Core
                                 .TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
                             string backupDest = Path.Combine(backupPath, relative);
                             transaction.MoveFile(file, backupDest);
-                            manifest.Add("MovedResidual=" + relative);
                             result.Log.Add("已移出无关残留航点至备份：" + mmDimName + "/" + fn);
                         }
                     }
@@ -2494,7 +2476,6 @@ namespace MCHostSwitcher.Core
                                 result.FilteredDeathWaypointCount += removed;
                             }
                         }
-                        manifest.Add("MinimapWaypoint=" + mmDimName + "|" + origName + "|waypoints.txt");
                     }
                 }
 
@@ -2507,15 +2488,14 @@ namespace MCHostSwitcher.Core
                 }
             }
 
+            FireStep("before-commit");
             if (options.ReplaceExistingTarget && Directory.Exists(targetWorld))
             {
                 transaction.MoveDirectory(targetWorld, Path.Combine(backupPath, "replaced-target", "world-map", targetName));
-                manifest.Add("ReplacedWorldTarget=1");
             }
             if (options.ReplaceExistingTarget && hasMinimapSave && Directory.Exists(targetMinimap))
             {
                 transaction.MoveDirectory(targetMinimap, Path.Combine(backupPath, "replaced-target", "minimap", targetName));
-                manifest.Add("ReplacedMinimapTarget=1");
             }
 
             Report(progress, result.Log, "正在改名存档文件夹...");
@@ -2524,11 +2504,9 @@ namespace MCHostSwitcher.Core
             {
                 transaction.MoveDirectory(sourceMinimap, targetMinimap);
             }
+            FireStep("after-commit");
 
-            File.WriteAllLines(
-                Path.Combine(backupPath, "backup_manifest.txt"),
-                manifest.ToArray(),
-                new UTF8Encoding(false));
+
             Report(progress, result.Log, "从机转主机完成。");
         }
 
@@ -2554,19 +2532,6 @@ namespace MCHostSwitcher.Core
             string targetWorld = Path.Combine(worldMapRoot, targetName);
             string targetMinimap = Path.Combine(minimapRoot, targetName);
 
-            List<string> manifest = new List<string>();
-            manifest.Add("Type=XaeroGuestToGuest");
-            manifest.Add("OutputMode=InPlace");
-            manifest.Add("Timestamp=" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
-            manifest.Add("XaeroRoot=" + options.XaeroRoot);
-            manifest.Add("SourceSave=" + options.SaveName);
-            manifest.Add("TargetSave=" + targetName);
-            manifest.Add("SourceWorldId=" + sourceWorldId);
-            manifest.Add("TargetWorldId=" + targetWorldId);
-            manifest.Add("WorldId=" + targetWorldId);
-            manifest.Add("WorldIdChanged=" + (worldIdChanged ? "1" : "0"));
-            manifest.Add("HasMinimap=" + (hasMinimapSave ? "1" : "0"));
-            manifest.Add("FilterDeathWaypoints=" + (filterDeath ? "1" : "0"));
 
             Report(progress, result.Log, "正在备份配置与航点文件...");
             string[] dimensions = Directory.GetDirectories(sourceWorld);
@@ -2612,7 +2577,6 @@ namespace MCHostSwitcher.Core
                     if (Directory.Exists(oldMw))
                     {
                         transaction.MoveDirectory(oldMw, newMw);
-                        manifest.Add("RenamedDim=" + dimName);
                     }
                     string dimCfgPath = Path.Combine(dimension, "dimension_config.txt");
                     if (File.Exists(dimCfgPath))
@@ -2660,7 +2624,6 @@ namespace MCHostSwitcher.Core
                                     result.FilteredDeathWaypointCount += removed;
                                 }
                             }
-                            manifest.Add("MinimapWaypoint=" + mmDimName + "|" + fn + "|" + newFn);
                         }
                         else if (filterDeath)
                         {
@@ -2670,7 +2633,6 @@ namespace MCHostSwitcher.Core
                             {
                                 transaction.WriteFile(file, filtered);
                                 result.FilteredDeathWaypointCount += removed;
-                                manifest.Add("FilteredWaypoint=" + mmDimName + "|" + fn);
                             }
                         }
                     }
@@ -2692,15 +2654,14 @@ namespace MCHostSwitcher.Core
                 }
             }
 
+            FireStep("before-commit");
             if (options.ReplaceExistingTarget && Directory.Exists(targetWorld))
             {
                 transaction.MoveDirectory(targetWorld, Path.Combine(backupPath, "replaced-target", "world-map", targetName));
-                manifest.Add("ReplacedWorldTarget=1");
             }
             if (options.ReplaceExistingTarget && hasMinimapSave && Directory.Exists(targetMinimap))
             {
                 transaction.MoveDirectory(targetMinimap, Path.Combine(backupPath, "replaced-target", "minimap", targetName));
-                manifest.Add("ReplacedMinimapTarget=1");
             }
 
             Report(progress, result.Log, "正在迁移存档目录为 " + targetName + "...");
@@ -2709,11 +2670,9 @@ namespace MCHostSwitcher.Core
             {
                 transaction.MoveDirectory(sourceMinimap, targetMinimap);
             }
+            FireStep("after-commit");
 
-            File.WriteAllLines(
-                Path.Combine(backupPath, "backup_manifest.txt"),
-                manifest.ToArray(),
-                new UTF8Encoding(false));
+
             Report(progress, result.Log, "从机换服迁移完成。");
         }
 
@@ -2831,6 +2790,7 @@ namespace MCHostSwitcher.Core
             }
             if (Directory.Exists(target))
             {
+                BackupPaths.CheckTree(target);
                 Directory.Delete(target, true);
             }
             return !Directory.Exists(target);
@@ -2912,7 +2872,7 @@ namespace MCHostSwitcher.Core
         {
             if (string.IsNullOrWhiteSpace(options.TargetWorldName))
             {
-                return "新的世界";
+                return string.Empty;
             }
             return options.TargetWorldName.Trim();
         }
@@ -3089,7 +3049,8 @@ namespace MCHostSwitcher.Core
         {
             string backupRoot = Path.Combine(rootXaeroDir, ".xaero-converter-backups");
             Directory.CreateDirectory(backupRoot);
-            string baseName = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "_" + label;
+            string baseName = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "-" +
+                Guid.NewGuid().ToString("N").Substring(0, 8) + "_" + label;
             string path = Path.Combine(backupRoot, baseName);
             int suffix = 2;
             while (Directory.Exists(path))
@@ -3173,7 +3134,7 @@ namespace MCHostSwitcher.Core
                 return false;
             }
             char[] invalid = Path.GetInvalidFileNameChars();
-            return value.IndexOfAny(invalid) < 0 &&
+            return BackupPaths.Name(value) &&
                 value != "." &&
                 value != "..";
         }

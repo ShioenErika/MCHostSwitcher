@@ -50,11 +50,15 @@ namespace MCHostSwitcher.UI
         private readonly Label targetLbl;
         private readonly WideDropDownComboBox targetCombo;
         private readonly Label outputLbl;
-        private readonly RadioButton copyOutputRadio;
-        private readonly RadioButton inPlaceOutputRadio;
+        private readonly CheckBox copyOutputRadio;
+        private ValidationResult preview;
+        private bool sharing;
+        private bool checking;
+        private TableLayoutPanel dirRow, outputRow;
+
         private readonly CheckBox replaceExistingCheck;
         private readonly TableLayoutPanel exportRow;
-        private readonly CheckBox customExportCheck;
+        private readonly Label customExportLabel;
         private readonly TextBox customExportText;
         private readonly MaterialButton customExportBrowseBtn;
         private readonly Label directionHintLabel;
@@ -97,11 +101,17 @@ namespace MCHostSwitcher.UI
 
         private readonly RoundedCardPanel previewCard;
         private readonly Label statusLabel;
+        private readonly FlowLayoutPanel summaryFlow;
+        private readonly StatusPill nativeCountPill;
+        private readonly StatusPill offlineGenPill;
+        private readonly StatusPill skipCountPill;
+        private readonly MaterialButton chooseOfflineBtn;
         private readonly MaterialButton copyLogBtn;
         private readonly MaterialButton clearLogBtn;
         private readonly RichTextBox previewBox;
         private readonly SmoothProgressBar progressBar;
 
+        internal Action<ConversionDirection, bool> OperationCompleted { get; set; }
         internal WideDropDownComboBox SaveCombo { get { return saveCombo; } }
         internal WideDropDownComboBox TemplateCombo { get { return templateCombo; } }
         internal WideDropDownComboBox TargetCombo { get { return targetCombo; } }
@@ -139,23 +149,21 @@ namespace MCHostSwitcher.UI
             splitContainer.Size = ThemeManager.SSize(960, 660);
             splitContainer.Orientation = Orientation.Vertical;
             splitContainer.SplitterWidth = ThemeManager.S(8);
-            splitContainer.Panel1MinSize = ThemeManager.S(420);
-            splitContainer.Panel2MinSize = ThemeManager.S(260);
-            splitContainer.SplitterDistance = ThemeManager.S(540);
+            splitContainer.Panel1MinSize = ThemeManager.S(360);
+            splitContainer.Panel2MinSize = ThemeManager.S(240);
+            splitContainer.SplitterDistance = ThemeManager.S(500);
             splitContainer.Dock = DockStyle.Fill;
             Controls.Add(splitContainer);
 
             // --- LEFT PANE ---
             actionBar = new Panel();
             actionBar.Dock = DockStyle.Bottom;
-            actionBar.AutoSize = true;
-            actionBar.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            actionBar.AutoSize = false;
             actionBar.Padding = ThemeManager.SPad(2, 10, 2, 2);
 
             actionFlow = new FlowLayoutPanel();
-            actionFlow.Dock = DockStyle.Top;
-            actionFlow.AutoSize = true;
-            actionFlow.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            actionFlow.Dock = DockStyle.Fill;
+            actionFlow.AutoSize = false;
             actionFlow.WrapContents = true;
             actionFlow.Margin = new Padding(0);
 
@@ -192,13 +200,21 @@ namespace MCHostSwitcher.UI
             openBackupBtn.ButtonStyle = MaterialButtonStyle.Text;
             openBackupBtn.CornerRadius = 18;
             openBackupBtn.Text = "打开备份";
-            openBackupBtn.FitWidth(80, 12, 36);
+            openBackupBtn.FitWidth(104, 14, 36);
             openBackupBtn.Margin = ThemeManager.SPad(0, 2, 0, 2);
             openBackupBtn.Enabled = false;
             openBackupBtn.Click += delegate { OpenLatestBackupDir(); };
             actionFlow.Controls.Add(openBackupBtn);
 
             actionBar.Controls.Add(actionFlow);
+            actionBar.Height = checkBtn.Height + ThemeManager.S(18);
+            splitContainer.Panel1.Resize += delegate
+            {
+                int avail = Math.Max(180, splitContainer.Panel1.ClientSize.Width - actionBar.Padding.Horizontal);
+                Size pref = actionFlow.GetPreferredSize(new Size(avail, 0));
+                int wantH = Math.Max(checkBtn.Height + ThemeManager.S(18), pref.Height + actionBar.Padding.Vertical + ThemeManager.S(4));
+                if (actionBar.Height != wantH) actionBar.Height = wantH;
+            };
 
             leftScrollPanel = new Panel();
             leftScrollPanel.Dock = DockStyle.Fill;
@@ -253,7 +269,7 @@ namespace MCHostSwitcher.UI
             saveCombo.SelectedIndexChanged += delegate
             {
                 if (suppressInvalidation) return;
-                userSelectedOfflineDims = null;
+                ClearLinks();
                 if (h2gRadio.Checked)
                 {
                     AutoMatchWorldSaveDir();
@@ -265,7 +281,7 @@ namespace MCHostSwitcher.UI
             basicGrid.Controls.Add(saveRow);
 
             // Row: Direction radios (wrap-friendly, tight top alignment)
-            TableLayoutPanel dirRow = MakeLabeledRow(labelColW);
+            dirRow = MakeLabeledRow(labelColW);
             dirLbl = MakeRowLabel("转换方向", true);
             dirLbl.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             dirLbl.Margin = ThemeManager.SPad(0, 4, 6, 0);
@@ -284,7 +300,7 @@ namespace MCHostSwitcher.UI
             h2gRadio.AutoSize = true;
             h2gRadio.Checked = true;
             h2gRadio.Margin = ThemeManager.SPad(0, 2, 14, 2);
-            h2gRadio.CheckedChanged += delegate { if (h2gRadio.Checked) { UpdateDirectionFields(); InvalidatePlan(); } };
+            h2gRadio.CheckedChanged += delegate { if (h2gRadio.Checked) DirectionChanged(); };
             dirFlow.Controls.Add(h2gRadio);
 
             g2hRadio = new RadioButton();
@@ -292,7 +308,7 @@ namespace MCHostSwitcher.UI
             g2hRadio.Font = ThemeManager.BodyFont;
             g2hRadio.AutoSize = true;
             g2hRadio.Margin = ThemeManager.SPad(0, 2, 14, 2);
-            g2hRadio.CheckedChanged += delegate { if (g2hRadio.Checked) { UpdateDirectionFields(); InvalidatePlan(); } };
+            g2hRadio.CheckedChanged += delegate { if (g2hRadio.Checked) DirectionChanged(); };
             dirFlow.Controls.Add(g2hRadio);
 
             g2gRadio = new RadioButton();
@@ -300,7 +316,7 @@ namespace MCHostSwitcher.UI
             g2gRadio.Font = ThemeManager.BodyFont;
             g2gRadio.AutoSize = true;
             g2gRadio.Margin = ThemeManager.SPad(0, 2, 0, 2);
-            g2gRadio.CheckedChanged += delegate { if (g2gRadio.Checked) { UpdateDirectionFields(); InvalidatePlan(); } };
+            g2gRadio.CheckedChanged += delegate { if (g2gRadio.Checked) DirectionChanged(); };
             dirFlow.Controls.Add(g2gRadio);
 
             dirRow.Controls.Add(dirFlow, 1, 0);
@@ -337,7 +353,7 @@ namespace MCHostSwitcher.UI
             basicGrid.Controls.Add(targetRow);
 
             // Row: Output mode (AutoSize stack)
-            TableLayoutPanel outputRow = MakeLabeledRow(labelColW);
+            outputRow = MakeLabeledRow(labelColW);
             outputLbl = MakeRowLabel("输出方式", true);
             outputLbl.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             outputLbl.Margin = ThemeManager.SPad(0, 4, 6, 0);
@@ -351,8 +367,8 @@ namespace MCHostSwitcher.UI
             outputFlow.WrapContents = false;
             outputFlow.Margin = new Padding(0);
 
-            copyOutputRadio = new RadioButton();
-            copyOutputRadio.Text = "复制输出（保留原存档，适合分享）";
+            copyOutputRadio = new CheckBox();
+            copyOutputRadio.Text = "保留原地图（推荐）";
             copyOutputRadio.Font = ThemeManager.BodyFont;
             copyOutputRadio.AutoSize = true;
             copyOutputRadio.Checked = true;
@@ -360,16 +376,10 @@ namespace MCHostSwitcher.UI
             copyOutputRadio.CheckedChanged += delegate { UpdateOutputModeState(); InvalidatePlan(); };
             outputFlow.Controls.Add(copyOutputRadio);
 
-            inPlaceOutputRadio = new RadioButton();
-            inPlaceOutputRadio.Text = "原地移动（直接改名，省空间）";
-            inPlaceOutputRadio.Font = ThemeManager.BodyFont;
-            inPlaceOutputRadio.AutoSize = true;
-            inPlaceOutputRadio.Margin = ThemeManager.SPad(0, 0, 0, 4);
-            inPlaceOutputRadio.CheckedChanged += delegate { UpdateOutputModeState(); InvalidatePlan(); };
-            outputFlow.Controls.Add(inPlaceOutputRadio);
+
 
             replaceExistingCheck = new CheckBox();
-            replaceExistingCheck.Text = "目标文件夹已存在时，先备份再替换";
+            replaceExistingCheck.Text = "备份并替换已有目标（不合并）";
             replaceExistingCheck.Font = ThemeManager.BodyFont;
             replaceExistingCheck.AutoSize = true;
             replaceExistingCheck.Margin = ThemeManager.SPad(0, 2, 0, 2);
@@ -391,13 +401,12 @@ namespace MCHostSwitcher.UI
             exportRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             exportRow.Margin = ThemeManager.SPad(0, 4, 0, 6);
 
-            customExportCheck = new CheckBox();
-            customExportCheck.Text = "导出到指定目录（自动生成标准 xaero\\ 分享包与使用说明）";
-            customExportCheck.Font = ThemeManager.BodyFont;
-            customExportCheck.AutoSize = true;
-            customExportCheck.Margin = ThemeManager.SPad(0, 0, 0, 4);
-            customExportCheck.CheckedChanged += delegate { UpdateOutputModeState(); InvalidatePlan(); };
-            exportRow.Controls.Add(customExportCheck, 0, 0);
+            customExportLabel = new Label();
+            customExportLabel.Text = "导出位置（请选择新空文件夹）";
+            customExportLabel.Font = ThemeManager.BodyBoldFont;
+            customExportLabel.AutoSize = true;
+            customExportLabel.Margin = ThemeManager.SPad(0, 0, 0, 4);
+            exportRow.Controls.Add(customExportLabel, 0, 0);
 
             TableLayoutPanel exportPathGrid = new TableLayoutPanel();
             exportPathGrid.Dock = DockStyle.Top;
@@ -548,7 +557,7 @@ namespace MCHostSwitcher.UI
             offlineRow.Margin = ThemeManager.SPad(0, 2, 0, 2);
 
             offlineMcaCheck = new CheckBox();
-            offlineMcaCheck.Text = "离线从 .mca 生成缺失维度（实验性）";
+            offlineMcaCheck.Text = "从存档离线补图（.mca）";
             offlineMcaCheck.Font = ThemeManager.BodyFont;
             offlineMcaCheck.AutoSize = true;
             offlineMcaCheck.Margin = ThemeManager.SPad(0, 0, 0, 4);
@@ -726,7 +735,8 @@ namespace MCHostSwitcher.UI
             prevGrid.Dock = DockStyle.Fill;
             prevGrid.ColumnCount = 1;
             prevGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            prevGrid.RowCount = 3;
+            prevGrid.RowCount = 4;
+            prevGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             prevGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             prevGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             prevGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, ThemeManager.S(16)));
@@ -761,7 +771,7 @@ namespace MCHostSwitcher.UI
             prevHead.Controls.Add(copyLogBtn);
 
             statusLabel = new Label();
-            statusLabel.Text = "选好存档后点「检查并预览」";
+            statusLabel.Text = "预览";
             statusLabel.Font = ThemeManager.BodyBoldFont;
             statusLabel.Dock = DockStyle.Fill;
             statusLabel.TextAlign = ContentAlignment.MiddleLeft;
@@ -770,19 +780,71 @@ namespace MCHostSwitcher.UI
             statusLabel.BringToFront();
             prevGrid.Controls.Add(prevHead, 0, 0);
 
+            summaryFlow = new FlowLayoutPanel();
+            summaryFlow.Dock = DockStyle.Top;
+            summaryFlow.AutoSize = true;
+            summaryFlow.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            summaryFlow.WrapContents = true;
+            summaryFlow.Margin = ThemeManager.SPad(0, 6, 0, 2);
+            summaryFlow.Visible = false;
+
+            nativeCountPill = new StatusPill();
+            nativeCountPill.Text = "原生 0";
+            nativeCountPill.Variant = PillVariant.Success;
+            nativeCountPill.FitToText(58, 10, 22);
+            nativeCountPill.Margin = ThemeManager.SPad(0, 2, 6, 2);
+            summaryFlow.Controls.Add(nativeCountPill);
+
+            offlineGenPill = new StatusPill();
+            offlineGenPill.Text = "补图 0";
+            offlineGenPill.Variant = PillVariant.Info;
+            offlineGenPill.FitToText(58, 10, 22);
+            offlineGenPill.Margin = ThemeManager.SPad(0, 2, 6, 2);
+            summaryFlow.Controls.Add(offlineGenPill);
+
+            skipCountPill = new StatusPill();
+            skipCountPill.Text = "跳过 0";
+            skipCountPill.Variant = PillVariant.Warning;
+            skipCountPill.FitToText(58, 10, 22);
+            skipCountPill.Margin = ThemeManager.SPad(0, 2, 8, 2);
+            summaryFlow.Controls.Add(skipCountPill);
+
+            chooseOfflineBtn = new MaterialButton();
+            chooseOfflineBtn.ButtonStyle = MaterialButtonStyle.Tonal;
+            chooseOfflineBtn.Font = ThemeManager.CaptionBoldFont;
+            chooseOfflineBtn.CornerRadius = 12;
+            chooseOfflineBtn.Text = "选择补图维度";
+            chooseOfflineBtn.FitWidth(96, 12, 24);
+            chooseOfflineBtn.Margin = ThemeManager.SPad(0, 1, 0, 1);
+            chooseOfflineBtn.Visible = false;
+            chooseOfflineBtn.Click += delegate
+            {
+                if (!h2gRadio.Checked) return;
+                advancedCard.Expanded = true;
+                if (string.IsNullOrWhiteSpace(worldSaveCombo.Text))
+                {
+                    AutoMatchWorldSaveDir();
+                    AutoDetectWorldIdFromSave();
+                }
+                offlineMcaCheck.Checked = true;
+                RunPreflight();
+            };
+            summaryFlow.Controls.Add(chooseOfflineBtn);
+            prevGrid.Controls.Add(summaryFlow, 0, 1);
+
             previewBox = new RichTextBox();
             previewBox.Dock = DockStyle.Fill;
             previewBox.ReadOnly = true;
             previewBox.BorderStyle = BorderStyle.None;
             previewBox.Font = ThemeManager.MonoFont;
             previewBox.Margin = ThemeManager.SPad(0, 6, 0, 6);
-            prevGrid.Controls.Add(previewBox, 0, 1);
+            prevGrid.Controls.Add(previewBox, 0, 2);
 
             progressBar = new SmoothProgressBar();
             progressBar.Dock = DockStyle.Fill;
             progressBar.Margin = ThemeManager.SPad(0, 4, 0, 2);
             progressBar.Visible = false;
-            prevGrid.Controls.Add(progressBar, 0, 2);
+            prevGrid.Controls.Add(progressBar, 0, 3);
 
             previewCard.Controls.Add(prevGrid);
             rightLayout.Controls.Add(previewCard, 0, 1);
@@ -823,8 +885,8 @@ namespace MCHostSwitcher.UI
 
         private void EnsureSplitDistanceBounds()
         {
-            int minLeft = ThemeManager.S(420);
-            int minRight = ThemeManager.S(260);
+            int minLeft = ThemeManager.S(360);
+            int minRight = ThemeManager.S(240);
             if (splitContainer.Width < minLeft + minRight + splitContainer.SplitterWidth) return;
             int maxLeft = Math.Max(minLeft, splitContainer.Width - splitContainer.SplitterWidth - minRight);
             int target = splitContainer.SplitterDistance;
@@ -849,11 +911,26 @@ namespace MCHostSwitcher.UI
 
         public void LoadWorkspace(WorkspaceContext ctx, List<string> worldPaths, string[] xaeroSaves, List<MultiplayerTemplate> templates)
         {
+            bool changed=workspace!=ctx;
             workspace = ctx ?? new WorkspaceContext();
             currentTemplates = templates ?? new List<MultiplayerTemplate>();
 
             suppressInvalidation = true;
-            string prevXaeroSave = saveCombo.Text;
+            if(changed)
+            {
+                customExportText.Clear();
+                serverText.Clear();
+                copyOutputRadio.Checked=true;
+                targetCombo.Text="";
+                latestBackupPath=null;
+                openBackupBtn.Enabled=false;
+                offlineMcaCheck.Checked=false;
+                includeMinimapCheck.Checked=true;
+                filterDeathCheck.Checked=sharing;
+                previewBox.Clear();
+            }
+            ClearLinks();
+            string prevXaeroSave = changed ? "" : saveCombo.Text;
             saveCombo.Items.Clear();
             if (xaeroSaves != null && xaeroSaves.Length > 0)
             {
@@ -879,7 +956,7 @@ namespace MCHostSwitcher.UI
             templateCombo.UpdateDropDownWidth();
 
             string prevTarget = targetCombo.Text;
-            string prevWorldSave = worldSaveCombo.Text;
+            string prevWorldSave = "";
             targetCombo.Items.Clear();
             worldSaveCombo.Items.Clear();
             if (worldPaths != null)
@@ -891,7 +968,7 @@ namespace MCHostSwitcher.UI
                 }
             }
             if (!string.IsNullOrEmpty(prevTarget)) targetCombo.Text = prevTarget;
-            else if (targetCombo.Items.Count > 0) targetCombo.SelectedIndex = 0;
+            else targetCombo.Text="";
             targetCombo.UpdateDropDownWidth();
 
             if (!string.IsNullOrEmpty(prevWorldSave) && Directory.Exists(prevWorldSave))
@@ -900,7 +977,7 @@ namespace MCHostSwitcher.UI
             }
             worldSaveCombo.UpdateDropDownWidth();
 
-            AutoMatchWorldSaveDir();
+            if(h2gRadio.Checked) AutoMatchWorldSaveDir();
             if (h2gRadio.Checked)
             {
                 bool foundId = AutoDetectWorldIdFromSave();
@@ -924,20 +1001,28 @@ namespace MCHostSwitcher.UI
         public void ApplyPreset(ConversionDirection dir, ConversionOutputMode mode, bool customExport)
         {
             suppressInvalidation = true;
+            sharing=customExport;
+            ClearLinks();
             if (dir == ConversionDirection.HostToGuest) h2gRadio.Checked = true;
             else if (dir == ConversionDirection.GuestToHost) g2hRadio.Checked = true;
             else g2gRadio.Checked = true;
 
             copyOutputRadio.Checked = (mode == ConversionOutputMode.CopyPreserveSource);
-            inPlaceOutputRadio.Checked = (mode == ConversionOutputMode.InPlaceMove);
-            customExportCheck.Checked = (mode == ConversionOutputMode.CopyPreserveSource) && customExport;
             suppressInvalidation = false;
 
+            dirRow.Visible=!sharing;
+            outputRow.Visible=!sharing;
+            filterDeathCheck.Checked=sharing;
+            startBtn.Text=sharing?"导出地图":"开始迁移";
+            openBackupBtn.Text=sharing?"打开导出目录":"打开备份";
+            openBackupBtn.FitWidth(104,14,36);
+            if(sharing) advancedCard.Expanded=true;
+            if(h2gRadio.Checked) AutoMatchWorldSaveDir();
             UpdateDirectionFields();
             InvalidatePlan();
             if (customExport)
             {
-                ShowToast("已预设为「复制并导出分享包」，选一个空文件夹就能打包", PillVariant.Info);
+                directionHintLabel.Text="会保留原图。航点含坐标，可在进阶选项关闭。";
             }
             else if (dir == ConversionDirection.GuestToGuest)
             {
@@ -946,6 +1031,43 @@ namespace MCHostSwitcher.UI
             else if (dir == ConversionDirection.GuestToHost)
             {
                 ShowToast("已预设为「从机 → 主机」，选好旧联机存档和目标世界名即可", PillVariant.Info);
+            }
+        }
+
+        private void ClearLinks()
+        {
+            bool prev=suppressInvalidation;
+            suppressInvalidation=true;
+            preview=null;
+            worldSaveCombo.SelectedIndex=-1;
+            worldSaveCombo.Text="";
+            worldIdText.Clear();
+            replaceExistingCheck.Checked=false;
+            lastAutoDetectedWorldId=null;
+            userSelectedOfflineDims=null;
+            offlineDimList.Items.Clear();
+            offlineCountPill.Text="预检后显示";
+            if(templateCombo.Items.Count>0) templateCombo.SelectedIndex=0;
+            suppressInvalidation=prev;
+        }
+
+        private void DirectionChanged()
+        {
+            if(suppressInvalidation) return;
+            ClearLinks();
+            if(h2gRadio.Checked) AutoMatchWorldSaveDir();
+            UpdateDirectionFields();
+            InvalidatePlan();
+        }
+
+        internal void MatchWorld(string path,bool receive)
+        {
+            if(receive) targetCombo.Text=Path.GetFileName(path);
+            else
+            {
+                int i=saveCombo.Items.IndexOf(Path.GetFileName(path));
+                saveCombo.SelectedIndex=i;
+                if(i<0) ShowToast("找不到同名地图，请核对源地图",PillVariant.Warning);
             }
         }
 
@@ -968,7 +1090,7 @@ namespace MCHostSwitcher.UI
 
         internal void RunPreflightSyncForTest()
         {
-            RunPreflight();
+            RunPreflight(true);
         }
 
         private void UpdateDirectionFields()
@@ -1024,6 +1146,10 @@ namespace MCHostSwitcher.UI
             worldSaveLbl.Enabled = enabled;
             worldSaveCombo.Enabled = enabled;
             worldSaveBrowseBtn.Enabled = enabled;
+            if (!enabled)
+            {
+                try { worldSaveCombo.SelectionLength = 0; worldSaveCombo.SelectionStart = 0; } catch { }
+            }
 
             offlineDimCard.Visible = enabled;
             rightLayout.RowStyles[0].Height = enabled ? ThemeManager.S(220) : 0F;
@@ -1032,10 +1158,12 @@ namespace MCHostSwitcher.UI
         private void UpdateOutputModeState()
         {
             bool isCopy = copyOutputRadio.Checked;
-            customExportCheck.Enabled = isCopy;
-            bool expOn = isCopy && customExportCheck.Checked;
-            customExportText.Enabled = expOn;
-            customExportBrowseBtn.Enabled = expOn;
+            exportRow.Visible=sharing;
+            if(sharing) directionHintLabel.Text="将保留原图。分享航点会包含坐标，可在进阶选项关闭。";
+            else if(!isCopy) directionHintLabel.Text="原地移动会移走源地图，备份只覆盖本次改动。";
+            else directionHintLabel.Text=g2gRadio.Checked?"同一世界换地址时，目标世界 ID 留空。":"保留源图，另建目标目录，需要额外磁盘空间。";
+            customExportText.Enabled = sharing;
+            customExportBrowseBtn.Enabled = sharing;
         }
 
         private void UpdateAdvancedSummary()
@@ -1167,16 +1295,17 @@ namespace MCHostSwitcher.UI
             if (tpl == null) return;
 
             suppressInvalidation = true;
+            replaceExistingCheck.Checked=false;
+            userSelectedOfflineDims=null;
+            worldIdText.Clear();
+            if(h2gRadio.Checked) AutoDetectWorldIdFromSave();
             serverText.Text = tpl.ServerSuffix ?? string.Empty;
             if (!string.IsNullOrEmpty(tpl.DetectedWorldId))
             {
                 worldIdText.Text = tpl.DetectedWorldId;
                 SetWorldIdPill("来自所选模板", PillVariant.Info);
             }
-            if (tpl.ExistsOnDisk && !customExportCheck.Checked)
-            {
-                replaceExistingCheck.Checked = true;
-            }
+
             suppressInvalidation = false;
             UpdateAdvancedSummary();
             InvalidatePlan();
@@ -1186,9 +1315,12 @@ namespace MCHostSwitcher.UI
         {
             if (suppressInvalidation) return;
             startBtn.Enabled = false;
+            preview=null;
+            summaryFlow.Visible = false;
+            chooseOfflineBtn.Visible = false;
             if (checkBtn.Enabled)
             {
-                statusLabel.Text = "参数改过了，再点一次「检查并预览」";
+                statusLabel.Text = "请重新预览";
                 statusLabel.ForeColor = ThemeManager.Current.Warning;
             }
         }
@@ -1332,7 +1464,7 @@ namespace MCHostSwitcher.UI
             options.OutputMode = copyOutputRadio.Checked
                 ? ConversionOutputMode.CopyPreserveSource
                 : ConversionOutputMode.InPlaceMove;
-            options.CustomExportXaeroRoot = (copyOutputRadio.Checked && customExportCheck.Checked)
+            options.CustomExportXaeroRoot = sharing
                 ? customExportText.Text.Trim()
                 : null;
             options.IncludeMinimapWaypoints = includeMinimapCheck.Checked;
@@ -1343,10 +1475,31 @@ namespace MCHostSwitcher.UI
             return options;
         }
 
-        private void RunPreflight()
+        private async void RunPreflight(bool sync=false)
         {
+            if(checking || worker.IsBusy) return;
             ConversionOptions options = BuildOptions();
-            ValidationResult v = xaeroService.Validate(options);
+            checking=true;
+            cts=new CancellationTokenSource();
+            options.ScanToken=cts.Token;
+            SetBusy(true);
+            statusLabel.Text="正在检查地图…";
+            progressBar.Indeterminate=true;
+            ValidationResult v;
+            try
+            {
+                v=sync ? xaeroService.Validate(options) : await System.Threading.Tasks.Task.Run(()=>xaeroService.Validate(options));
+                if(IsDisposed) return;
+                if(cts!=null && cts.IsCancellationRequested) { statusLabel.Text="已取消预览"; return; }
+            }
+            finally
+            {
+                checking=false;
+                if(cts!=null) { cts.Dispose(); cts=null; }
+                if(!IsDisposed) SetBusy(false);
+            }
+            if(IsDisposed) return;
+            preview=v;
             SyncOfflineDimChecklist(v);
 
             ThemePalette p = ThemeManager.Current;
@@ -1365,6 +1518,16 @@ namespace MCHostSwitcher.UI
 
             if (options.Direction == ConversionDirection.HostToGuest)
             {
+                nativeCountPill.Text = "原生 " + v.ConvertedDimensions.Count;
+                nativeCountPill.FitToText(58, 10, 22);
+                offlineGenPill.Text = "补图 " + v.OfflineGeneratableDimensions.Count;
+                offlineGenPill.FitToText(58, 10, 22);
+                skipCountPill.Text = "跳过 " + v.IncompleteDimensions.Count;
+                skipCountPill.Variant = v.IncompleteDimensions.Count > 0 ? PillVariant.Warning : PillVariant.Neutral;
+                skipCountPill.FitToText(58, 10, 22);
+                chooseOfflineBtn.Visible = !offlineMcaCheck.Checked && v.IncompleteDimensions.Count > 0;
+                summaryFlow.Visible = true;
+                AppendLog(string.Format("原生 {0}   ·   补图 {1}   ·   跳过 {2}",v.ConvertedDimensions.Count,v.OfflineGeneratableDimensions.Count,v.IncompleteDimensions.Count),p.Primary,true);
                 AppendLog(string.Empty, p.TextPrimary, false);
                 AppendLog("维度明细：", p.Primary, true);
                 AppendLog("  原生已转换 (" + v.ConvertedDimensions.Count + ")：" +
@@ -1383,10 +1546,15 @@ namespace MCHostSwitcher.UI
                 }
                 if (v.IncompleteDimensions.Count > 0)
                 {
-                    AppendLog("  跳过大地图但保留航点 (" + v.IncompleteDimensions.Count + ")：" +
+                    AppendLog("  跳过缺失的大地图 (" + v.IncompleteDimensions.Count + ")：" +
                         string.Join(", ", v.IncompleteDimensions.ToArray()),
                         p.Warning, false);
                 }
+            }
+            else
+            {
+                summaryFlow.Visible = false;
+                chooseOfflineBtn.Visible = false;
             }
             AppendLog(string.Empty, p.TextPrimary, false);
 
@@ -1400,25 +1568,27 @@ namespace MCHostSwitcher.UI
                 AppendLog((isLarge ? string.Empty : "! ") + warn, isLarge ? p.Danger : p.Warning, isLarge);
             }
 
+            previewBox.SelectionStart=0;
+            previewBox.ScrollToCaret();
             startBtn.Enabled = !v.HasErrors;
             if (v.HasErrors)
             {
-                statusLabel.Text = "还有问题没处理，请看下面红字";
+                statusLabel.Text = "请检查";
                 statusLabel.ForeColor = p.Danger;
             }
             else if (v.IncompleteDimensions.Count > 0)
             {
-                statusLabel.Text = "可转换：离线补齐 " + v.OfflineGeneratableDimensions.Count + " 个，跳过 " + v.IncompleteDimensions.Count + " 个大地图";
+                statusLabel.Text = "预览通过";
                 statusLabel.ForeColor = p.Warning;
             }
             else if (v.OfflineGeneratableDimensions.Count > 0)
             {
-                statusLabel.Text = "可转换：保留 " + v.ConvertedDimensions.Count + " 个原生，离线补 " + v.OfflineGeneratableDimensions.Count + " 个";
+                statusLabel.Text = "预览通过";
                 statusLabel.ForeColor = p.Success;
             }
             else
             {
-                statusLabel.Text = "✓ 检查通过，点「开始转换」就行";
+                statusLabel.Text = "✓ 可执行";
                 statusLabel.ForeColor = p.Success;
             }
         }
@@ -1437,8 +1607,9 @@ namespace MCHostSwitcher.UI
             }
 
             ConversionOptions options = BuildOptions();
-            ValidationResult v = xaeroService.Validate(options);
-            if (v.HasErrors)
+            ValidationResult v=preview;
+            if(v!=null) options.PreviewFingerprint=v.Fingerprint;
+            if (v==null || v.HasErrors)
             {
                 RunPreflight();
                 return;
@@ -1446,6 +1617,13 @@ namespace MCHostSwitcher.UI
 
             bool partial = v.IncompleteDimensions.Count > 0;
             StringBuilder msg = new StringBuilder();
+            msg.AppendLine("源地图："+options.SaveName);
+            msg.AppendLine("目标："+Path.Combine(v.EffectiveOutputXaeroRoot,"world-map",v.TargetSaveName));
+            msg.AppendLine("世界 ID："+v.EffectiveWorldId);
+            if(!string.IsNullOrEmpty(options.WorldSaveDir)) msg.AppendLine("读取存档："+options.WorldSaveDir);
+            if(sharing) msg.AppendLine(options.IncludeMinimapWaypoints?"分享包含自定义航点及坐标。":"不含航点。");
+            if(!copyOutputRadio.Checked) msg.AppendLine("原地操作会移走源地图。");
+            if(v.OfflineGeneratableDimensions.Count>0 && sharing) msg.AppendLine("离线补图可能包含队友未探索的区域。");
             if (v.OfflineGeneratableDimensions.Count > 0)
             {
                 msg.AppendLine("会从 .mca 离线生成以下维度（共 " + v.TotalOfflineMcaFiles + " 个区域）：");
@@ -1455,13 +1633,13 @@ namespace MCHostSwitcher.UI
             }
             if (partial)
             {
-                msg.AppendLine("以下维度没有大地图数据，会先备份并跳过大地图（航点照常保留）：");
+                msg.AppendLine("以下维度没有大地图数据，将跳过大地图，航点按所选设置处理：");
                 foreach (string d in v.IncompleteDimensions) msg.AppendLine("• " + d);
                 msg.AppendLine();
             }
             else if (v.OfflineGeneratableDimensions.Count == 0)
             {
-                msg.AppendLine("马上开始转换，操作前会自动备份，随时能还原。");
+                msg.AppendLine("请核对以上路径及输出内容。");
             }
             if (v.TargetAlreadyExists && options.ReplaceExistingTarget)
             {
@@ -1469,13 +1647,11 @@ namespace MCHostSwitcher.UI
             }
             msg.Append("确定开始吗？");
 
-            DialogResult confirm = MessageBox.Show(
+            if (!HostReviewDialog.Confirm(
+                this,
+                partial ? "确认跳过缺失大地图维度" : (sharing ? "确认导出分享包" : "确认开始迁移"),
                 msg.ToString(),
-                partial ? "确认跳过缺失大地图维度" : "确认开始转换",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Question,
-                MessageBoxDefaultButton.Button2);
-            if (confirm != DialogResult.Yes) return;
+                sharing ? "确认导出" : "确认开始")) return;
 
             options.AllowIncompleteDimensions = partial;
             if (cts != null) cts.Dispose();
@@ -1508,6 +1684,7 @@ namespace MCHostSwitcher.UI
         {
             ConversionOptions options = (ConversionOptions)e.Argument;
             CancellationToken token = cts != null ? cts.Token : CancellationToken.None;
+            options.ScanToken=token;
             e.Result = xaeroService.Execute(
                 options,
                 delegate(string msg) { worker.ReportProgress(-1, msg); },
@@ -1528,11 +1705,12 @@ namespace MCHostSwitcher.UI
                 if (cp.TotalUnits > 0 && progressBar.Maximum != cp.TotalUnits)
                     progressBar.Maximum = cp.TotalUnits;
                 progressBar.Value = Math.Max(0, Math.Min(progressBar.Maximum, cp.CompletedUnits));
-                statusLabel.Text = cp.Message;
+                statusLabel.Text = cp.CompletedUnits+" / "+cp.TotalUnits;
+                tip.SetToolTip(statusLabel,cp.Message);
                 return;
             }
             string msg = Convert.ToString(e.UserState);
-            statusLabel.Text = msg;
+            statusLabel.Text = "处理中…";
             AppendLog(msg, ThemeManager.Current.TextPrimary, false);
         }
 
@@ -1551,15 +1729,15 @@ namespace MCHostSwitcher.UI
             }
 
             ConversionResult result = (ConversionResult)e.Result;
-            latestBackupPath = result.BackupPath;
+            latestBackupPath = result.IsCustomExport ? (result.Success ? result.ExportPackageRoot : null) : result.BackupPath;
             openBackupBtn.Enabled = !string.IsNullOrEmpty(latestBackupPath) && Directory.Exists(latestBackupPath);
 
             if (result.Cancelled)
             {
                 foreach (string line in result.Log) AppendLog(line, p.Warning, false);
-                statusLabel.Text = "已取消并恢复原样";
+                statusLabel.Text = "已取消，请核对日志";
                 statusLabel.ForeColor = p.Warning;
-                ShowToast("已取消转换，临时文件已清理", PillVariant.Warning);
+                ShowToast("已取消，详见操作记录", PillVariant.Warning);
                 return;
             }
 
@@ -1588,13 +1766,17 @@ namespace MCHostSwitcher.UI
             {
                 AppendLog("已过滤死亡点：" + result.FilteredDeathWaypointCount + " 个", p.Primary, false);
             }
-            AppendLog("备份与日志：" + result.BackupPath, p.TextSecondary, false);
+            if(!sharing) AppendLog("备份与日志：" + result.BackupPath, p.TextSecondary, false);
 
-            statusLabel.Text = result.IsCustomExport ? "✓ 分享包已导出，直接发给队友就行" : "✓ 转换完成，备份已留好";
-            statusLabel.ForeColor = p.Success;
-            ShowToast(result.IsCustomExport ? "分享包导出完成！" : "地图转换完成，备份已保存", PillVariant.Success);
+            if(sharing) AppendLog("请自行压缩导出内容并发送给队友。",p.TextPrimary,true);
+            bool skipped=preview!=null && preview.IncompleteDimensions.Count>0;
+            statusLabel.Text = skipped ? "有跳过项" : result.IsCustomExport ? "✓ 已导出" : "✓ 已完成";
+            statusLabel.ForeColor = skipped?p.Warning:p.Success;
+            if(skipped) AppendLog("跳过大地图："+string.Join("、",preview.IncompleteDimensions),p.Warning,true);
+            ShowToast(skipped?"部分维度未迁移，请查看记录":result.IsCustomExport ? "分享包导出完成！" : "地图转换完成，备份已保存", PillVariant.Success);
 
-            if (workspaceChangedCallback != null) workspaceChangedCallback();
+            if (OperationCompleted != null) OperationCompleted(CurrentDirection(), skipped);
+            else if (workspaceChangedCallback != null) workspaceChangedCallback();
         }
 
         private void SetBusy(bool busy)
@@ -1608,7 +1790,6 @@ namespace MCHostSwitcher.UI
             serverText.Enabled = !busy;
             targetCombo.Enabled = !busy;
             copyOutputRadio.Enabled = !busy;
-            inPlaceOutputRadio.Enabled = !busy;
             replaceExistingCheck.Enabled = !busy;
             includeMinimapCheck.Enabled = !busy;
             filterDeathCheck.Enabled = !busy && includeMinimapCheck.Checked;
@@ -1621,7 +1802,6 @@ namespace MCHostSwitcher.UI
                 worldSaveLbl.Enabled = false;
                 worldSaveCombo.Enabled = false;
                 worldSaveBrowseBtn.Enabled = false;
-                customExportCheck.Enabled = false;
                 customExportText.Enabled = false;
                 customExportBrowseBtn.Enabled = false;
             }
@@ -1702,6 +1882,10 @@ namespace MCHostSwitcher.UI
             worldSaveCombo.ApplyTheme(palette);
             worldIdPill.ApplyTheme(palette);
             offlineCountPill.ApplyTheme(palette);
+            nativeCountPill.ApplyTheme(palette);
+            offlineGenPill.ApplyTheme(palette);
+            skipCountPill.ApplyTheme(palette);
+            chooseOfflineBtn.ApplyTheme(palette);
             progressBar.ApplyTheme(palette);
 
             checkBtn.ApplyTheme(palette);

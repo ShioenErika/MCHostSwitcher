@@ -8,6 +8,13 @@ namespace MCHostSwitcher.Core
     {
         private readonly List<Action> undoActions = new List<Action>();
 
+        internal MapBackup Journal;
+        internal string BackupFolder;
+        private void Log(string op, string src, string dst)
+        {
+            if (Journal!=null) Journal.Record(op,src,dst);
+        }
+
         public void MoveDirectory(string source, string destination)
         {
             if (!Directory.Exists(source))
@@ -24,11 +31,13 @@ namespace MCHostSwitcher.Core
                 CreateDirectory(destParent);
             }
 
+            Log("D",source,destination);
             Directory.Move(source, destination);
             undoActions.Add(delegate
             {
                 if (Directory.Exists(destination) && !Directory.Exists(source))
                 {
+                    Directory.CreateDirectory(Path.GetDirectoryName(source));
                     Directory.Move(destination, source);
                 }
             });
@@ -50,11 +59,13 @@ namespace MCHostSwitcher.Core
                 CreateDirectory(destParent);
             }
 
+            Log("F",source,destination);
             File.Move(source, destination);
             undoActions.Add(delegate
             {
                 if (File.Exists(destination) && !File.Exists(source))
                 {
+                    Directory.CreateDirectory(Path.GetDirectoryName(source));
                     File.Move(destination, source);
                 }
             });
@@ -69,12 +80,24 @@ namespace MCHostSwitcher.Core
             {
                 Directory.CreateDirectory(dir);
             }
-            File.WriteAllBytes(path, content);
+            if (Journal != null)
+            {
+                string bak=null;
+                if(existed)
+                {
+                    bak=Path.Combine(BackupFolder,"undo",Guid.NewGuid().ToString("N"));
+                    Directory.CreateDirectory(Path.GetDirectoryName(bak));
+                    File.WriteAllBytes(bak,original);
+                    if (BackupPaths.Digest(bak)!=BackupPaths.Digest(path)) throw new IOException("源文件发生变化。");
+                }
+                Log(existed ? "W" : "N",path,bak);
+            }
+            BackupPaths.Atomic(path, content);
             undoActions.Add(delegate
             {
                 if (existed)
                 {
-                    File.WriteAllBytes(path, original);
+                    BackupPaths.Atomic(path, original);
                 }
                 else if (File.Exists(path))
                 {
@@ -97,6 +120,7 @@ namespace MCHostSwitcher.Core
                 DirectoryInfo parent = Directory.GetParent(cur);
                 cur = parent == null ? null : parent.FullName;
             }
+            for(int n=created.Count-1;n>=0;n--) Log("C",created[n],null);
             Directory.CreateDirectory(path);
             undoActions.Add(delegate
             {
@@ -117,6 +141,7 @@ namespace MCHostSwitcher.Core
             {
                 return;
             }
+            Log("E",path,null);
             Directory.Delete(path);
             undoActions.Add(delegate
             {

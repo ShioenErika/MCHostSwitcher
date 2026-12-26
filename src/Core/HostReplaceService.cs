@@ -15,6 +15,7 @@ namespace MCHostSwitcher.Core
         Matches,
         PlayerDataMissing,
         HashMismatch,
+        PlayerDataDamaged,
         PlayerDataOlderAndMismatch
     }
 
@@ -36,6 +37,10 @@ namespace MCHostSwitcher.Core
         public double PosZ { get; set; }
         public int InventoryCount { get; set; }
         public bool HasInventory { get; set; }
+        public string Problem { get; internal set; }
+        internal string FileHash;
+        internal string PayloadHash;
+        internal PlayerNbtSummary Summary;
         public bool ParseOk { get; set; }
         public bool IsCurrentHost { get; set; }
         public long Size { get; set; }
@@ -64,7 +69,7 @@ namespace MCHostSwitcher.Core
         {
             if (!HasPos)
             {
-                return "-";
+                return "未知";
             }
             return string.Format(
                 CultureInfo.InvariantCulture,
@@ -77,7 +82,7 @@ namespace MCHostSwitcher.Core
             List<string> notes = new List<string>();
             if (!ParseOk)
             {
-                notes.Add("无法解析");
+                notes.Add(!FileMatchesInnerUuid ? "UUID 不符" : "不可用");
             }
             else
             {
@@ -105,6 +110,8 @@ namespace MCHostSwitcher.Core
     public sealed class WorldHostSnapshot
     {
         public string WorldDir { get; set; }
+        internal string LevelHash;
+        internal string OldFileHash;
         public string WorldName { get; set; }
         public string LevelPath { get; set; }
         public string PlayerDataDir { get; set; }
@@ -139,7 +146,8 @@ namespace MCHostSwitcher.Core
         {
             get
             {
-                return OldHostSyncStatus == OldHostSyncStatus.PlayerDataMissing ||
+                return OldHostSyncStatus == OldHostSyncStatus.PlayerDataDamaged ||
+                    OldHostSyncStatus == OldHostSyncStatus.PlayerDataMissing ||
                     OldHostSyncStatus == OldHostSyncStatus.HashMismatch ||
                     OldHostSyncStatus == OldHostSyncStatus.PlayerDataOlderAndMismatch;
             }
@@ -153,12 +161,14 @@ namespace MCHostSwitcher.Core
                 {
                     case OldHostSyncStatus.Matches:
                         return "与 playerdata 一致（无需回写）";
+                    case OldHostSyncStatus.PlayerDataDamaged:
+                        return "房主玩家文件损坏，需确认修复";
                     case OldHostSyncStatus.PlayerDataMissing:
                         return "playerdata 中缺少旧房主文件";
                     case OldHostSyncStatus.PlayerDataOlderAndMismatch:
-                        return "playerdata 旧于 level.dat 且哈希不一致";
+                        return "两份进度不同，文件时间仅供参考";
                     case OldHostSyncStatus.HashMismatch:
-                        return "playerdata 与 level.dat 哈希不一致";
+                        return "两份进度不同，文件时间仅供参考";
                     case OldHostSyncStatus.NoHostPlayerTag:
                         return "level.dat 无 Data.Player";
                     default:
@@ -168,11 +178,19 @@ namespace MCHostSwitcher.Core
         }
     }
 
+    public enum HostAction { Replace, Sync, RestoreSelf }
+
     public sealed class HostReplaceOptions
     {
         public string WorldDir { get; set; }
         public string TargetPlayerFilePath { get; set; }
-        public bool SyncOldHostToPlayerData { get; set; }
+        private bool? sync;
+        public bool SyncOldHostToPlayerData { get { return sync == true; } set { sync = value; } }
+        internal bool HasChoice { get { return sync.HasValue; } }
+        public HostAction Action { get; set; }
+        public bool ConfirmRepair { get; set; }
+        public bool ConfirmRestoreSelf { get; set; }
+        public WorldHostSnapshot Preview { get; set; }
         public string BackupRoot { get; set; }
         public bool AllowUuidMismatch { get; set; }
         public bool AllowDataVersionMismatch { get; set; }
@@ -181,6 +199,7 @@ namespace MCHostSwitcher.Core
 
     public sealed class HostReplaceResult
     {
+        public bool NoChange { get; internal set; }
         public bool Success { get; set; }
         public bool Verified { get; set; }
         public string LevelBackupPath { get; set; }
@@ -236,163 +255,67 @@ namespace MCHostSwitcher.Core
         public WorldHostSnapshot InspectWorld(string worldDir, WorkspaceContext ctx)
         {
             WorldHostSnapshot snap = new WorldHostSnapshot();
-            snap.WorldDir = WorkspaceLocator.TrimDir(worldDir);
-            snap.WorldName = Path.GetFileName(snap.WorldDir);
-            snap.LevelPath = Path.Combine(snap.WorldDir, "level.dat");
-            snap.PlayerDataDir = Path.Combine(snap.WorldDir, "playerdata");
-
-            if (!File.Exists(snap.LevelPath))
-            {
-                snap.Errors.Add("未找到 level.dat 文件。");
-                return snap;
-            }
-            if (!Directory.Exists(snap.PlayerDataDir))
-            {
-                snap.Errors.Add("未找到 playerdata 文件夹。");
-                return snap;
-            }
-
-            string userCachePath = ctx == null ? null : ctx.UserCachePath;
-            string usernameCachePath = ctx == null ? null : ctx.UsernameCachePath;
-            if (string.IsNullOrEmpty(userCachePath) && string.IsNullOrEmpty(usernameCachePath))
-            {
-                // 如果只选了 saves/<世界>，尝试向上探测缓存文件
-                WorkspaceContext probed = WorkspaceLocator.Resolve(snap.WorldDir);
-                userCachePath = probed.UserCachePath;
-                usernameCachePath = probed.UsernameCachePath;
-            }
-            PlayerNameCache nameCache = PlayerNameCache.LoadFromFiles(userCachePath, usernameCachePath);
-            snap.NameCacheCount = nameCache.Count;
-
-            byte[] levelBytes;
-            List<NbtTag> dataTags;
-            NbtTag playerTag;
             try
             {
-                bool gz;
-                levelBytes = NbtReader.ReadNbtFile(snap.LevelPath, out gz);
-                int payloadStart = NbtReader.RootPayloadStart(levelBytes);
-                NbtReader.Skip(levelBytes, payloadStart, NbtReader.TagCompound);
-                List<NbtTag> rootTags = NbtReader.Children(levelBytes, payloadStart);
-                NbtTag dataTag = NbtReader.Find(rootTags, "Data");
-                if (dataTag == null || dataTag.Type != NbtReader.TagCompound)
-                {
-                    snap.Errors.Add("level.dat 中没有 Data 复合标签。");
-                    return snap;
-                }
-                dataTags = NbtReader.Children(levelBytes, dataTag.Start);
-                playerTag = NbtReader.Find(dataTags, "Player");
-                if (playerTag != null && playerTag.Type != NbtReader.TagCompound)
-                {
-                    snap.Errors.Add("level.dat 中的 Data.Player 不是复合标签。");
-                    return snap;
-                }
-            }
-            catch (Exception ex)
-            {
-                snap.Errors.Add("level.dat 无法解析：" + ex.Message);
-                return snap;
-            }
+                snap.WorldDir = WorkspaceLocator.TrimDir(Path.GetFullPath(worldDir));
+                snap.WorldName = Path.GetFileName(snap.WorldDir);
+                snap.LevelPath = Path.Combine(snap.WorldDir, "level.dat");
+                snap.PlayerDataDir = Path.Combine(snap.WorldDir, "playerdata");
+                ctx = ctx ?? WorkspaceLocator.Resolve(snap.WorldDir);
+                HostBackup.Root(snap.WorldDir, ctx);
+                HostBackup.CheckPath(snap.PlayerDataDir);
+                PlayerNameCache cache = PlayerNameCache.LoadFromFiles(ctx.UserCachePath, ctx.UsernameCachePath);
+                snap.NameCacheCount = cache.Count;
 
-            snap.LevelDatModified = File.GetLastWriteTime(snap.LevelPath);
-
-            NbtTag dvTag = NbtReader.Find(dataTags, "DataVersion");
-            if (dvTag != null && dvTag.Type == NbtReader.TagInt)
-            {
-                snap.DataVersion = NbtReader.ReadInt(levelBytes, dvTag.Start);
-            }
-
-            if (playerTag == null)
-            {
-                snap.HasPlayerTag = false;
+                byte[] raw = HostBackup.Read(snap.LevelPath);
+                HostData level = HostData.Level(raw);
+                snap.LevelHash = HostBackup.Hash(raw);
+                snap.LevelDatModified = File.GetLastWriteTime(snap.LevelPath);
+                snap.DataVersion = level.Version;
+                snap.HasPlayerTag = level.Player != null;
                 snap.OldHostSyncStatus = OldHostSyncStatus.NoHostPlayerTag;
-            }
-            else
-            {
-                snap.HasPlayerTag = true;
-                snap.HostPlayerPayloadLength = playerTag.End - playerTag.Start;
-                snap.HostPlayerPayloadSha256 = NbtReader.Sha256Hex(
-                    levelBytes, playerTag.Start, snap.HostPlayerPayloadLength);
-
-                List<NbtTag> playerKeys = NbtReader.Children(levelBytes, playerTag.Start);
-                PlayerNbtSummary hostSummary = NbtReader.TryExtractPlayerSummary(levelBytes, playerKeys);
-                snap.HostPlayerSummary = hostSummary;
-                snap.HostUuid = hostSummary.InnerUuid;
-                snap.HostIsLegacyUuid = hostSummary.IsLegacyUuid;
-                snap.HostUuidVersionLabel = hostSummary.UuidVersionLabel;
-                snap.HostName = nameCache.Lookup(snap.HostUuid);
-
-                if (string.IsNullOrEmpty(snap.HostUuid))
+                if (snap.HasPlayerTag)
                 {
-                    snap.OldHostSyncStatus = OldHostSyncStatus.HostUuidUnknown;
+                    PlayerNbtSummary summary = level.Summary;
+                    snap.HostPlayerSummary = summary;
+                    snap.HostUuid = summary.InnerUuid;
+                    snap.HostIsLegacyUuid = summary.IsLegacyUuid;
+                    snap.HostUuidVersionLabel = summary.UuidVersionLabel;
+                    snap.HostName = cache.Lookup(snap.HostUuid);
+                    snap.HostPlayerPayloadLength = level.Player.Length;
+                    snap.HostPlayerPayloadSha256 = HostBackup.Hash(level.Player);
+                    snap.OldHostPlayerDataPath = Path.Combine(snap.PlayerDataDir, snap.HostUuid + ".dat");
+                    snap.OldHostSyncStatus = OldHostSyncStatus.PlayerDataMissing;
                 }
-                else
+
+                if (Directory.Exists(snap.PlayerDataDir))
                 {
-                    snap.OldHostPlayerDataPath = Path.Combine(
-                        snap.PlayerDataDir, snap.HostUuid + ".dat");
-                    if (!File.Exists(snap.OldHostPlayerDataPath))
+                    foreach (string file in Directory.GetFiles(snap.PlayerDataDir))
                     {
-                        snap.OldHostPlayerDataExists = false;
-                        snap.OldHostSyncStatus = OldHostSyncStatus.PlayerDataMissing;
-                    }
-                    else
-                    {
+                        if (!UuidFileRegex.IsMatch(Path.GetFileName(file).ToLowerInvariant())) continue;
+                        PlayerRecord rec = ReadPlayerRecord(file, cache, snap.HostUuid);
+                        snap.Players.Add(rec);
+                        if (!rec.IsCurrentHost) continue;
+                        if (snap.OldHostPlayerDataExists) throw new IOException("发现重复房主文件，已停止。");
                         snap.OldHostPlayerDataExists = true;
-                        snap.OldHostPlayerDataModified = File.GetLastWriteTime(snap.OldHostPlayerDataPath);
-                        try
-                        {
-                            bool gzOld;
-                            byte[] pb = NbtReader.ReadNbtFile(snap.OldHostPlayerDataPath, out gzOld);
-                            int ps = NbtReader.RootPayloadStart(pb);
-                            int pe = NbtReader.Skip(pb, ps, NbtReader.TagCompound);
-                            snap.OldHostPlayerDataSha256 = NbtReader.Sha256Hex(pb, ps, pe - ps);
-                            List<NbtTag> oldPdKeys = NbtReader.Children(pb, ps);
-                            snap.OldHostPlayerDataSummary = NbtReader.TryExtractPlayerSummary(pb, oldPdKeys);
-                            if (string.Equals(
-                                snap.OldHostPlayerDataSha256,
-                                snap.HostPlayerPayloadSha256,
-                                StringComparison.Ordinal))
-                            {
-                                snap.OldHostSyncStatus = OldHostSyncStatus.Matches;
-                            }
-                            else if (snap.OldHostPlayerDataModified < snap.LevelDatModified)
-                            {
-                                snap.OldHostSyncStatus = OldHostSyncStatus.PlayerDataOlderAndMismatch;
-                            }
-                            else
-                            {
-                                snap.OldHostSyncStatus = OldHostSyncStatus.HashMismatch;
-                            }
-                        }
-                        catch (Exception)
-                        {
-                            snap.OldHostSyncStatus = OldHostSyncStatus.HashMismatch;
-                        }
+                        snap.OldHostPlayerDataModified = rec.Modified;
+                        snap.OldFileHash = rec.FileHash;
+                        if (!rec.FileMatchesInnerUuid || rec.FileHash == null) throw new IOException(rec.Problem);
+                        snap.OldHostPlayerDataSummary = rec.ParseOk ? rec.Summary : null;
+                        snap.OldHostPlayerDataSha256 = rec.PayloadHash;
+                        snap.OldHostSyncStatus = !rec.ParseOk ? OldHostSyncStatus.PlayerDataDamaged :
+                            rec.PayloadHash == snap.HostPlayerPayloadSha256 ? OldHostSyncStatus.Matches :
+                            rec.Modified < snap.LevelDatModified ? OldHostSyncStatus.PlayerDataOlderAndMismatch :
+                            OldHostSyncStatus.HashMismatch;
                     }
                 }
-            }
-
-            foreach (string file in Directory.GetFiles(snap.PlayerDataDir, "*.dat"))
-            {
-                if (!UuidFileRegex.IsMatch(Path.GetFileName(file)))
+                snap.Players.Sort(delegate(PlayerRecord x, PlayerRecord y)
                 {
-                    continue;
-                }
-                PlayerRecord rec = ReadPlayerRecord(file, nameCache, snap.HostUuid);
-                snap.Players.Add(rec);
+                    return x.IsCurrentHost == y.IsCurrentHost ? y.Modified.CompareTo(x.Modified) :
+                        y.IsCurrentHost.CompareTo(x.IsCurrentHost);
+                });
             }
-
-            List<PlayerRecord> sortedPlayers = snap.Players
-                .OrderByDescending(delegate(PlayerRecord p) { return p.IsCurrentHost; })
-                .ThenByDescending(delegate(PlayerRecord p) { return p.Modified; })
-                .ToList();
-            snap.Players.Clear();
-            snap.Players.AddRange(sortedPlayers);
-
-            if (snap.Players.Count == 0)
-            {
-                snap.Errors.Add("playerdata 文件夹中没有 <玩家UUID>.dat 文件。");
-            }
+            catch (Exception ex) { snap.Errors.Add(ex.Message); }
             return snap;
         }
 
@@ -426,463 +349,73 @@ namespace MCHostSwitcher.Core
         public HostReplaceResult ExecuteReplace(HostReplaceOptions options)
         {
             HostReplaceResult result = new HostReplaceResult();
-            if (options == null || string.IsNullOrEmpty(options.WorldDir) ||
-                string.IsNullOrEmpty(options.TargetPlayerFilePath))
-            {
-                result.Log.Add("参数不完整。");
-                return result;
-            }
-
-            WorldHostSnapshot snap = InspectWorld(options.WorldDir, options.Workspace);
-            if (snap.Errors.Count > 0)
-            {
-                result.Log.AddRange(snap.Errors);
-                return result;
-            }
-
-            if (!File.Exists(options.TargetPlayerFilePath))
-            {
-                result.Log.Add("找不到所选玩家文件：" + options.TargetPlayerFilePath);
-                return result;
-            }
-
-            string targetFileUuid = Path.GetFileNameWithoutExtension(options.TargetPlayerFilePath).ToLowerInvariant();
-            byte[] srcBytes;
-            int srcPayloadStart;
-            int srcPayloadEnd;
-            PlayerNbtSummary srcSummary;
             try
             {
-                bool gzSrc;
-                srcBytes = NbtReader.ReadNbtFile(options.TargetPlayerFilePath, out gzSrc);
-                srcPayloadStart = NbtReader.RootPayloadStart(srcBytes);
-                srcPayloadEnd = NbtReader.Skip(srcBytes, srcPayloadStart, NbtReader.TagCompound);
-                List<NbtTag> srcTags = NbtReader.Children(srcBytes, srcPayloadStart);
-                srcSummary = NbtReader.TryExtractPlayerSummary(srcBytes, srcTags);
-            }
-            catch (Exception ex)
-            {
-                result.Log.Add("读取所选玩家数据失败：" + ex.Message);
-                return result;
-            }
-
-            if (!string.IsNullOrEmpty(srcSummary.InnerUuid) &&
-                !string.Equals(srcSummary.InnerUuid, targetFileUuid, StringComparison.OrdinalIgnoreCase) &&
-                !options.AllowUuidMismatch)
-            {
-                result.Log.Add("文件内 UUID 与文件名不一致，请确认后再执行。");
-                return result;
-            }
-
-            if (srcSummary.DataVersion > 0 && snap.DataVersion > 0 &&
-                srcSummary.DataVersion != snap.DataVersion &&
-                !options.AllowDataVersionMismatch)
-            {
-                result.Log.Add("玩家 DataVersion (" + srcSummary.DataVersion +
-                    ") 与世界 DataVersion (" + snap.DataVersion + ") 不一致，请确认后再执行。");
-                return result;
-            }
-
-            byte[] payload = new byte[srcPayloadEnd - srcPayloadStart];
-            Buffer.BlockCopy(srcBytes, srcPayloadStart, payload, 0, payload.Length);
-
-            // 读取 level.dat 原始内容以便字节级拼接
-            bool gzLevel;
-            byte[] levelBytes = NbtReader.ReadNbtFile(snap.LevelPath, out gzLevel);
-            int levelRootStart = NbtReader.RootPayloadStart(levelBytes);
-            int levelNbtEnd = NbtReader.Skip(levelBytes, levelRootStart, NbtReader.TagCompound);
-            List<NbtTag> rootTags = NbtReader.Children(levelBytes, levelRootStart);
-            NbtTag dataTag = NbtReader.Find(rootTags, "Data");
-            List<NbtTag> dataTags = NbtReader.Children(levelBytes, dataTag.Start);
-            NbtTag playerTag = NbtReader.Find(dataTags, "Player");
-
-            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
-            string selectedEffectiveUuid = string.IsNullOrEmpty(srcSummary.InnerUuid)
-                ? targetFileUuid
-                : srcSummary.InnerUuid;
-
-            // 可选：先备份并回写旧房主 Data.Player 到 playerdata/<旧房主UUID>.dat
-            bool shouldSyncOldHost = options.SyncOldHostToPlayerData &&
-                playerTag != null &&
-                !string.IsNullOrEmpty(snap.HostUuid) &&
-                !string.Equals(selectedEffectiveUuid, snap.HostUuid, StringComparison.OrdinalIgnoreCase) &&
-                snap.NeedsOldHostSyncPrompt;
-
-            if (shouldSyncOldHost)
-            {
-                string oldPdPath = Path.Combine(snap.PlayerDataDir, snap.HostUuid + ".dat");
-                bool oldExisted = File.Exists(oldPdPath);
-                string oldBakPath = null;
-                if (oldExisted)
+                if (options == null || string.IsNullOrWhiteSpace(options.WorldDir)) throw new IOException("请选择存档。");
+                WorkspaceContext ctx = options.Workspace ?? WorkspaceLocator.Resolve(options.WorldDir);
+                WorldHostSnapshot snap = InspectWorld(options.WorldDir, ctx);
+                if (snap.Errors.Count > 0) throw new IOException(snap.Errors[0]);
+                PlayerRecord candidate = null;
+                if (options.Action == HostAction.Replace)
                 {
-                    oldBakPath = UniqueBackupFile(oldPdPath + ".bak-" + stamp);
-                    try
-                    {
-                        File.Copy(oldPdPath, oldBakPath, false);
-                    }
-                    catch (Exception ex)
-                    {
-                        result.Log.Add("备份旧房主 playerdata 失败：" + ex.Message);
-                        return result;
-                    }
+                    candidate = snap.Players.SingleOrDefault(p => HostBackup.Same(p.FilePath, options.TargetPlayerFilePath));
+                    if (candidate == null) throw new IOException("请选择当前世界内的玩家文件。");
+                    if (!candidate.ParseOk) throw new IOException(candidate.Problem);
+                    if (candidate.IsCurrentHost) throw new IOException("你已是当前房主，无需替换。可单独选择恢复本人进度。");
                 }
-
-                byte[] oldPayload = new byte[playerTag.End - playerTag.Start];
-                Buffer.BlockCopy(levelBytes, playerTag.Start, oldPayload, 0, oldPayload.Length);
-                byte[] oldFileNbt = new byte[3 + oldPayload.Length];
-                oldFileNbt[0] = NbtReader.TagCompound;
-                oldFileNbt[1] = 0;
-                oldFileNbt[2] = 0;
-                Buffer.BlockCopy(oldPayload, 0, oldFileNbt, 3, oldPayload.Length);
-
-                try
+                else if (options.Action == HostAction.RestoreSelf)
                 {
-                    WriteFileAtomically(oldPdPath, NbtReader.GzipBytes(oldFileNbt));
-                    bool gzVerify;
-                    byte[] verifyOld = NbtReader.ReadNbtFile(oldPdPath, out gzVerify);
-                    int vs = NbtReader.RootPayloadStart(verifyOld);
-                    int ve = NbtReader.Skip(verifyOld, vs, NbtReader.TagCompound);
-                    string gotOldHash = NbtReader.Sha256Hex(verifyOld, vs, ve - vs);
-                    if (gotOldHash != NbtReader.Sha256Hex(oldPayload))
-                    {
-                        throw new IOException("回读旧房主 playerdata SHA-256 不一致。");
-                    }
-                    result.OldHostSyncPerformed = true;
-                    result.OldHostPlayerDataBackupPath = oldBakPath;
-                    result.OldHostPlayerDataCreated = !oldExisted;
-                    result.Log.Add("已将旧房主 Data.Player 同步回写至 " + Path.GetFileName(oldPdPath) +
-                        (oldExisted ? ("（原文件备份：" + Path.GetFileName(oldBakPath) + "）") : "（新建）"));
+                    if (!options.ConfirmRestoreSelf) throw new IOException("从玩家文件恢复当前房主需要二次确认。");
+                    candidate = snap.Players.SingleOrDefault(p => p.IsCurrentHost);
+                    if (candidate == null || !candidate.ParseOk) throw new IOException("当前房主没有可用的玩家文件。");
                 }
-                catch (Exception ex)
+                else if (options.Action != HostAction.Sync || !snap.HasPlayerTag)
+                    throw new IOException("当前世界没有可同步的本地主机进度。");
+
+                WorldHostSnapshot seen = options.Preview;
+                if (seen != null && (!HostBackup.Same(seen.WorldDir, snap.WorldDir) ||
+                    seen.Errors.Count != 0 || seen.LevelHash != snap.LevelHash || seen.OldFileHash != snap.OldFileHash ||
+                    (candidate != null && !seen.Players.Any(p => HostBackup.Same(p.FilePath, candidate.FilePath) &&
+                        p.FileHash == candidate.FileHash))))
+                    throw new IOException("存档或玩家文件在预览后有变化，请重新核对。");
+
+                if (options.Action != HostAction.RestoreSelf && snap.NeedsOldHostSyncPrompt)
                 {
-                    result.Log.Add("回写旧房主 playerdata 失败：" + ex.Message);
-                    if (oldExisted && !string.IsNullOrEmpty(oldBakPath) && File.Exists(oldBakPath))
-                    {
-                        try
-                        {
-                            File.Copy(oldBakPath, oldPdPath, true);
-                        }
-                        catch (Exception) { }
-                    }
+                    if (!options.HasChoice) throw new IOException("请明确选择当前房主下次加入时使用的进度。");
+                    if (!snap.OldHostPlayerDataExists && !options.SyncOldHostToPlayerData)
+                        throw new IOException("缺少玩家文件，请确认新建后再操作。");
+                    if (snap.OldHostSyncStatus == OldHostSyncStatus.PlayerDataDamaged &&
+                        (!options.ConfirmRepair || !options.SyncOldHostToPlayerData))
+                        throw new IOException("玩家文件损坏，请确认备份并用本地主机进度修复。");
+                }
+                if (options.Action != HostAction.Replace &&
+                    (!snap.NeedsOldHostSyncPrompt || (options.Action == HostAction.Sync && !options.SyncOldHostToPlayerData)))
+                {
+                    result.NoChange = true;
+                    result.Log.Add(!snap.NeedsOldHostSyncPrompt ? "进度一致，无需改动。" : "保留现有玩家文件，尚未换主。");
                     return result;
                 }
-            }
+                if (!options.AllowDataVersionMismatch && snap.DataVersion > 0 &&
+                    ((candidate != null && DifferentVersion(snap.DataVersion, candidate.DataVersion)) ||
+                    (snap.OldHostPlayerDataSummary != null && DifferentVersion(snap.DataVersion, snap.OldHostPlayerDataSummary.DataVersion)) ||
+                    (snap.HostPlayerSummary != null && DifferentVersion(snap.DataVersion, snap.HostPlayerSummary.DataVersion))))
+                    throw new IOException("角色与世界的数据版本不同，需单独确认。");
 
-            // 拼接新的 level.dat
-            byte[] nbtOnly = new byte[levelNbtEnd];
-            Buffer.BlockCopy(levelBytes, 0, nbtOnly, 0, levelNbtEnd);
-            byte[] trailer = new byte[levelBytes.Length - levelNbtEnd];
-            Buffer.BlockCopy(levelBytes, levelNbtEnd, trailer, 0, trailer.Length);
-
-            byte[] newNbt;
-            int oldPlayerLen = 0;
-            if (playerTag != null)
-            {
-                oldPlayerLen = playerTag.End - playerTag.Start;
-                newNbt = NbtReader.ReplaceRange(nbtOnly, playerTag.Start, playerTag.End, payload);
+                HostBackup.Execute(snap, candidate, options, ctx, result);
             }
-            else
-            {
-                byte[] name = Encoding.UTF8.GetBytes("Player");
-                byte[] insert = new byte[payload.Length + 3 + name.Length];
-                insert[0] = NbtReader.TagCompound;
-                insert[1] = 0;
-                insert[2] = (byte)name.Length;
-                Buffer.BlockCopy(name, 0, insert, 3, name.Length);
-                Buffer.BlockCopy(payload, 0, insert, 3 + name.Length, payload.Length);
-                newNbt = NbtReader.ReplaceRange(nbtOnly, dataTag.Start, dataTag.Start, insert);
-                result.Log.Add("level.dat 原先缺少 Data.Player，将新建该标签。");
-            }
-
-            if (trailer.Length == 8)
-            {
-                int backLe = BitConverter.ToInt32(trailer, 4);
-                if (backLe == levelNbtEnd)
-                {
-                    Array.Copy(BitConverter.GetBytes(newNbt.Length), 0, trailer, 4, 4);
-                }
-                else if (NbtReader.ReadInt(trailer, 4) == levelNbtEnd)
-                {
-                    byte[] be = new byte[4];
-                    be[0] = (byte)(newNbt.Length >> 24);
-                    be[1] = (byte)(newNbt.Length >> 16);
-                    be[2] = (byte)(newNbt.Length >> 8);
-                    be[3] = (byte)newNbt.Length;
-                    Array.Copy(be, 0, trailer, 4, 4);
-                }
-            }
-
-            byte[] newFileNbt = NbtReader.Concat(newNbt, trailer);
-
-            string levelBackupPath = UniqueBackupFile(
-                Path.Combine(snap.WorldDir, "level.dat.bak-" + stamp));
-            result.LevelBackupPath = levelBackupPath;
-            try
-            {
-                File.Copy(snap.LevelPath, levelBackupPath, false);
-            }
-            catch (Exception ex)
-            {
-                result.Log.Add("备份 level.dat 失败：" + ex.Message);
-                return result;
-            }
-
-            try
-            {
-                WriteFileAtomically(snap.LevelPath, NbtReader.GzipBytes(newFileNbt));
-            }
-            catch (Exception ex)
-            {
-                result.Log.Add("写入 level.dat 失败：" + ex.Message);
-                result.Log.Add("原备份位于：" + levelBackupPath);
-                return result;
-            }
-
-            // 回读 SHA-256 与其余标签逐字节校验
-            bool verified = false;
-            string detail;
-            try
-            {
-                bool gz4;
-                byte[] rb = NbtReader.ReadNbtFile(snap.LevelPath, out gz4);
-                int rStart = NbtReader.RootPayloadStart(rb);
-                int rEnd = NbtReader.Skip(rb, rStart, NbtReader.TagCompound);
-                List<NbtTag> rt = NbtReader.Children(rb, rStart);
-                NbtTag dt = NbtReader.Find(rt, "Data");
-                List<NbtTag> dk = NbtReader.Children(rb, dt.Start);
-                NbtTag pt = NbtReader.Find(dk, "Player");
-                if (pt == null)
-                {
-                    detail = "写入后找不到 Data.Player";
-                }
-                else
-                {
-                    string gotHash = NbtReader.Sha256Hex(rb, pt.Start, pt.End - pt.Start);
-                    string wantHash = NbtReader.Sha256Hex(payload);
-                    bool same = string.Equals(gotHash, wantHash, StringComparison.Ordinal);
-                    bool layoutOk = rEnd == rb.Length - trailer.Length;
-                    bool headOk = true;
-                    bool tailOk = true;
-                    if (playerTag != null)
-                    {
-                        headOk = NbtReader.RegionEquals(rb, 0, pt.Start, levelBytes, 0, playerTag.Start);
-                        int tailLen = levelNbtEnd - playerTag.End;
-                        tailOk = NbtReader.RegionEquals(rb, pt.End, tailLen, levelBytes, playerTag.End, tailLen);
-                    }
-                    verified = same && layoutOk && headOk && tailOk;
-                    detail = "SHA-256 " + (same ? "一致" : "不一致") +
-                        "，其余标签 " + (headOk && tailOk ? "未变" : "有变化") +
-                        "，结构 " + (layoutOk ? "完整" : "异常");
-                }
-            }
-            catch (Exception ex)
-            {
-                detail = "回读校验失败：" + ex.Message;
-            }
-
-            result.Success = true;
-            result.Verified = verified;
-            result.VerificationDetail = detail;
-            result.Log.Add("Data.Player 替换范围：" +
-                (playerTag != null ? (oldPlayerLen + " 字节 -> ") : "新建 ") +
-                payload.Length + " 字节");
-            result.Log.Add("level.dat 备份：" + levelBackupPath);
-            result.Log.Add("校验结果：" + detail);
-
-            // 写入统一备份清单以支持一键还原
-            string manifestRoot = options.BackupRoot;
-            if (string.IsNullOrEmpty(manifestRoot))
-            {
-                if (options.Workspace != null && !string.IsNullOrEmpty(options.Workspace.VersionRoot))
-                {
-                    manifestRoot = Path.Combine(options.Workspace.VersionRoot, ".mc-host-switcher-backups");
-                }
-                else
-                {
-                    manifestRoot = Path.Combine(snap.WorldDir, ".mc-host-switcher-backups");
-                }
-            }
-            string manifestDir = CreateUniqueDirectory(manifestRoot, stamp + "_host-replace");
-            result.ManifestBackupDir = manifestDir;
-            List<string> manifest = new List<string>();
-            manifest.Add("Type=HostReplace");
-            manifest.Add("Timestamp=" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
-            manifest.Add("WorldDir=" + snap.WorldDir);
-            manifest.Add("WorldName=" + snap.WorldName);
-            manifest.Add("LevelBackupPath=" + levelBackupPath);
-            manifest.Add("OldHostUuid=" + (snap.HostUuid ?? string.Empty));
-            manifest.Add("NewHostUuid=" + selectedEffectiveUuid);
-            manifest.Add("OldHostSyncPerformed=" + (result.OldHostSyncPerformed ? "1" : "0"));
-            manifest.Add("OldHostPlayerDataPath=" + (snap.OldHostPlayerDataPath ?? string.Empty));
-            manifest.Add("OldHostPlayerDataBackupPath=" + (result.OldHostPlayerDataBackupPath ?? string.Empty));
-            manifest.Add("OldHostPlayerDataCreated=" + (result.OldHostPlayerDataCreated ? "1" : "0"));
-            File.WriteAllLines(
-                Path.Combine(manifestDir, "backup_manifest.txt"),
-                manifest.ToArray(),
-                new UTF8Encoding(false));
-
+            catch (Exception ex) { result.Log.Add(ex.Message); }
             return result;
         }
 
-        public HostReplaceResult SyncCurrentHostToPlayerData(
-            string worldDir,
-            WorkspaceContext ctx,
-            string backupRoot)
+        private static bool DifferentVersion(int world, int player)
         {
-            HostReplaceResult result = new HostReplaceResult();
-            if (string.IsNullOrEmpty(worldDir))
-            {
-                result.Log.Add("存档路径为空。");
-                return result;
-            }
+            return player > 0 && world != player;
+        }
 
-            WorldHostSnapshot snap = InspectWorld(worldDir, ctx);
-            if (snap.Errors.Count > 0)
-            {
-                result.Log.AddRange(snap.Errors);
-                return result;
-            }
-            if (!snap.HasPlayerTag)
-            {
-                result.Log.Add("level.dat 中没有 Data.Player，无需/无法同步。");
-                return result;
-            }
-            if (string.IsNullOrEmpty(snap.HostUuid))
-            {
-                result.Log.Add("无法识别 level.dat 中当前房主的 UUID。");
-                return result;
-            }
-            if (snap.OldHostSyncStatus == OldHostSyncStatus.Matches)
-            {
-                result.Success = true;
-                result.Verified = true;
-                result.OldHostSyncPerformed = false;
-                result.VerificationDetail = "已一致，无需同步";
-                result.Log.Add("level.dat 的 Data.Player 与 playerdata/" + snap.HostUuid + ".dat 已完全一致，无需同步。");
-                return result;
-            }
-
-            byte[] levelBytes;
-            NbtTag playerTag;
-            try
-            {
-                bool gzLevel;
-                levelBytes = NbtReader.ReadNbtFile(snap.LevelPath, out gzLevel);
-                int levelRootStart = NbtReader.RootPayloadStart(levelBytes);
-                NbtReader.Skip(levelBytes, levelRootStart, NbtReader.TagCompound);
-                List<NbtTag> rootTags = NbtReader.Children(levelBytes, levelRootStart);
-                NbtTag dataTag = NbtReader.Find(rootTags, "Data");
-                List<NbtTag> dataTags = NbtReader.Children(levelBytes, dataTag.Start);
-                playerTag = NbtReader.Find(dataTags, "Player");
-                if (playerTag == null || playerTag.Type != NbtReader.TagCompound)
-                {
-                    result.Log.Add("level.dat 中找不到有效的 Data.Player。");
-                    return result;
-                }
-            }
-            catch (Exception ex)
-            {
-                result.Log.Add("读取 level.dat 失败：" + ex.Message);
-                return result;
-            }
-
-            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
-            string pdPath = Path.Combine(snap.PlayerDataDir, snap.HostUuid + ".dat");
-            bool existed = File.Exists(pdPath);
-            string bakPath = null;
-            if (existed)
-            {
-                bakPath = UniqueBackupFile(pdPath + ".bak-" + stamp);
-                try
-                {
-                    File.Copy(pdPath, bakPath, false);
-                }
-                catch (Exception ex)
-                {
-                    result.Log.Add("备份原 playerdata 失败：" + ex.Message);
-                    return result;
-                }
-            }
-
-            byte[] payload = new byte[playerTag.End - playerTag.Start];
-            Buffer.BlockCopy(levelBytes, playerTag.Start, payload, 0, payload.Length);
-            byte[] fileNbt = new byte[3 + payload.Length];
-            fileNbt[0] = NbtReader.TagCompound;
-            fileNbt[1] = 0;
-            fileNbt[2] = 0;
-            Buffer.BlockCopy(payload, 0, fileNbt, 3, payload.Length);
-
-            try
-            {
-                WriteFileAtomically(pdPath, NbtReader.GzipBytes(fileNbt));
-                bool gzVerify;
-                byte[] verifyBytes = NbtReader.ReadNbtFile(pdPath, out gzVerify);
-                int vs = NbtReader.RootPayloadStart(verifyBytes);
-                int ve = NbtReader.Skip(verifyBytes, vs, NbtReader.TagCompound);
-                string gotHash = NbtReader.Sha256Hex(verifyBytes, vs, ve - vs);
-                string wantHash = NbtReader.Sha256Hex(payload);
-                if (!string.Equals(gotHash, wantHash, StringComparison.Ordinal))
-                {
-                    throw new IOException("回读 playerdata SHA-256 与 level.dat 不一致。");
-                }
-            }
-            catch (Exception ex)
-            {
-                result.Log.Add("同步写入 playerdata 失败：" + ex.Message);
-                try
-                {
-                    if (existed && !string.IsNullOrEmpty(bakPath) && File.Exists(bakPath))
-                    {
-                        File.Copy(bakPath, pdPath, true);
-                    }
-                    else if (!existed && File.Exists(pdPath))
-                    {
-                        File.Delete(pdPath);
-                    }
-                }
-                catch (Exception) { }
-                return result;
-            }
-
-            string manifestRoot = backupRoot;
-            if (string.IsNullOrEmpty(manifestRoot))
-            {
-                if (ctx != null && !string.IsNullOrEmpty(ctx.VersionRoot))
-                {
-                    manifestRoot = Path.Combine(ctx.VersionRoot, ".mc-host-switcher-backups");
-                }
-                else
-                {
-                    manifestRoot = Path.Combine(snap.WorldDir, ".mc-host-switcher-backups");
-                }
-            }
-            string manifestDir = CreateUniqueDirectory(manifestRoot, stamp + "_host-sync-only");
-            List<string> manifest = new List<string>();
-            manifest.Add("Type=HostSyncOnly");
-            manifest.Add("Timestamp=" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
-            manifest.Add("WorldDir=" + snap.WorldDir);
-            manifest.Add("WorldName=" + snap.WorldName);
-            manifest.Add("HostUuid=" + snap.HostUuid);
-            manifest.Add("HostName=" + (snap.HostName ?? string.Empty));
-            manifest.Add("OldHostPlayerDataPath=" + pdPath);
-            manifest.Add("OldHostPlayerDataBackupPath=" + (bakPath ?? string.Empty));
-            manifest.Add("OldHostPlayerDataCreated=" + (!existed ? "1" : "0"));
-            File.WriteAllLines(
-                Path.Combine(manifestDir, "backup_manifest.txt"),
-                manifest.ToArray(),
-                new UTF8Encoding(false));
-
-            result.Success = true;
-            result.Verified = true;
-            result.OldHostSyncPerformed = true;
-            result.OldHostPlayerDataBackupPath = bakPath;
-            result.OldHostPlayerDataCreated = !existed;
-            result.ManifestBackupDir = manifestDir;
-            result.VerificationDetail = "SHA-256 一致";
-            result.Log.Add("已将当前房主 Data.Player 同步至 " + Path.GetFileName(pdPath) +
-                (existed ? ("（原文件备份：" + Path.GetFileName(bakPath) + "）") : "（新建）"));
-            result.Log.Add("回读校验：SHA-256 一致");
-            return result;
+        public HostReplaceResult SyncCurrentHostToPlayerData(string worldDir, WorkspaceContext ctx, string backupRoot)
+        {
+            return ExecuteReplace(new HostReplaceOptions { Action = HostAction.Sync, WorldDir = worldDir,
+                SyncOldHostToPlayerData = true, Workspace = ctx, BackupRoot = backupRoot });
         }
 
         public static string FormatPlayerSummaryLine(PlayerNbtSummary summary)
@@ -891,12 +424,12 @@ namespace MCHostSwitcher.Core
             {
                 return "(无数据)";
             }
-            string lv = summary.HasXpLevel ? ("Lv." + summary.XpLevel) : "-";
-            string inv = summary.HasInventory ? (summary.InventoryCount + " 格") : "-";
+            string lv = summary.HasXpLevel ? ("Lv." + summary.XpLevel) : "未知";
+            string inv = summary.HasInventory ? (summary.InventoryCount + " 条") : "未知";
             string dim = string.IsNullOrEmpty(summary.Dimension) ? "未知" : summary.Dimension;
             string pos = summary.HasPos
                 ? string.Format(CultureInfo.InvariantCulture, "{0:F0}, {1:F0}, {2:F0}", summary.PosX, summary.PosY, summary.PosZ)
-                : "-";
+                : "未知";
             return string.Format("等级 {0}  |  背包 {1}  |  维度 {2}  |  坐标 ({3})", lv, inv, dim, pos);
         }
 
@@ -909,27 +442,20 @@ namespace MCHostSwitcher.Core
             rec.FilePath = path;
             rec.FileUuid = Path.GetFileNameWithoutExtension(path).ToLowerInvariant();
             rec.UuidVersionLabel = NbtReader.GetUuidVersionLabel(rec.FileUuid);
-            FileInfo fi = new FileInfo(path);
-            rec.Size = fi.Length;
-            rec.Modified = fi.LastWriteTime;
             rec.DataVersion = -1;
             rec.Dimension = "未知";
-
-            string fallbackName = nameCache.Lookup(rec.FileUuid);
-            if (!string.IsNullOrEmpty(fallbackName))
-            {
-                rec.PlayerName = fallbackName;
-            }
-
+            rec.PlayerName = nameCache.Lookup(rec.FileUuid);
+            rec.IsCurrentHost = string.Equals(rec.FileUuid, currentHostUuid, StringComparison.OrdinalIgnoreCase);
             try
             {
-                bool gz;
-                byte[] pb = NbtReader.ReadNbtFile(path, out gz);
-                int ps = NbtReader.RootPayloadStart(pb);
-                NbtReader.Skip(pb, ps, NbtReader.TagCompound);
-                List<NbtTag> keys = NbtReader.Children(pb, ps);
-                PlayerNbtSummary summary = NbtReader.TryExtractPlayerSummary(pb, keys);
-                rec.InnerUuid = summary.InnerUuid;
+                byte[] raw = HostBackup.Read(path);
+                rec.Modified = File.GetLastWriteTime(path);
+                rec.Size = raw.Length;
+                rec.FileHash = HostBackup.Hash(raw);
+                HostData player = HostData.PlayerFile(raw, rec);
+                rec.PayloadHash = HostBackup.Hash(player.Player);
+                rec.Summary = player.Summary;
+                PlayerNbtSummary summary = rec.Summary;
                 rec.IsLegacyUuid = summary.IsLegacyUuid;
                 if (!string.IsNullOrEmpty(summary.InnerUuid))
                 {
@@ -951,80 +477,13 @@ namespace MCHostSwitcher.Core
                 rec.InventoryCount = summary.InventoryCount;
                 rec.HasInventory = summary.HasInventory;
                 rec.ParseOk = true;
-                rec.IsCurrentHost = !string.IsNullOrEmpty(currentHostUuid) &&
-                    !string.IsNullOrEmpty(rec.EffectiveUuid) &&
-                    string.Equals(rec.EffectiveUuid, currentHostUuid, StringComparison.OrdinalIgnoreCase);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
                 rec.ParseOk = false;
+                rec.Problem = ex.Message;
             }
             return rec;
-        }
-
-        private static void WriteFileAtomically(string path, byte[] bytes)
-        {
-            string tmpPath = path + ".tmp";
-            try
-            {
-                File.WriteAllBytes(tmpPath, bytes);
-                if (File.Exists(path))
-                {
-                    try
-                    {
-                        File.Replace(tmpPath, path, null);
-                    }
-                    catch (Exception)
-                    {
-                        File.Delete(path);
-                        File.Move(tmpPath, path);
-                    }
-                }
-                else
-                {
-                    File.Move(tmpPath, path);
-                }
-            }
-            catch (Exception)
-            {
-                try
-                {
-                    if (File.Exists(tmpPath))
-                    {
-                        File.Delete(tmpPath);
-                    }
-                }
-                catch (Exception) { }
-                throw;
-            }
-        }
-
-        private static string UniqueBackupFile(string basePath)
-        {
-            if (!File.Exists(basePath))
-            {
-                return basePath;
-            }
-            int dup = 2;
-            while (File.Exists(basePath + "-" + dup))
-            {
-                dup++;
-            }
-            return basePath + "-" + dup;
-        }
-
-        private static string CreateUniqueDirectory(string root, string baseName)
-        {
-            Directory.CreateDirectory(root);
-            string path = Path.Combine(root, baseName);
-            int dup = 2;
-            while (Directory.Exists(path))
-            {
-                path = Path.Combine(root, baseName + "_" + dup);
-                dup++;
-            }
-            Directory.CreateDirectory(path);
-            return path;
         }
 
         private static bool ContainsIgnoreCase(string text, string keyword)

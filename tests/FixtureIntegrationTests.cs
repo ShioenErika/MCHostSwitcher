@@ -141,6 +141,8 @@ internal static class FixtureIntegrationTests
                 string saveDir = Path.Combine(tempRoot, "saves", primarySave);
                 WorldHostSnapshot before = svc.InspectWorld(saveDir, ctx);
                 string oldHost = before.HostUuid;
+                string ftbQuestsBefore = ComputeSubtreeDigest(Path.Combine(saveDir, "ftbquests"));
+                string ftbTeamsBefore = ComputeSubtreeDigest(Path.Combine(saveDir, "ftbteams"));
 
                 PlayerRecord target = null;
                 foreach (PlayerRecord p in before.Players)
@@ -165,6 +167,10 @@ internal static class FixtureIntegrationTests
                 WorldHostSnapshot after = svc.InspectWorld(saveDir, ctx);
                 AssertTrue(string.Equals(after.HostUuid, target.EffectiveUuid, StringComparison.OrdinalIgnoreCase),
                     "host switched to selected player UUID");
+                AssertTrue(string.Equals(ftbQuestsBefore, ComputeSubtreeDigest(Path.Combine(saveDir, "ftbquests")), StringComparison.Ordinal),
+                    "ftbquests subtree unchanged by host replace");
+                AssertTrue(string.Equals(ftbTeamsBefore, ComputeSubtreeDigest(Path.Combine(saveDir, "ftbteams")), StringComparison.Ordinal),
+                    "ftbteams subtree unchanged by host replace");
 
                 BackupRestoreService restoreSvc = new BackupRestoreService();
                 List<BackupRecord> backups = restoreSvc.ListRecentBackups(ctx);
@@ -292,6 +298,9 @@ internal static class FixtureIntegrationTests
                 opts.SaveName = mpFolder;
                 opts.Direction = ConversionDirection.GuestToHost;
                 opts.TargetWorldName = "RestoredTestWorld";
+                string stub = Path.Combine(tempRoot,"saves",opts.TargetWorldName);
+                Directory.CreateDirectory(Path.Combine(stub,"region"));
+                File.Copy(Path.Combine(tempRoot,"saves",primarySave,"level.dat"),Path.Combine(stub,"level.dat"));
 
                 ValidationResult v = svc.Validate(opts);
                 AssertTrue(!v.HasErrors, "guest->host validate ok: " + string.Join(" | ", v.Errors.ToArray()));
@@ -1007,6 +1016,32 @@ internal static class FixtureIntegrationTests
         {
             CopyDirectory(pdSrc, Path.Combine(dst, "playerdata"));
         }
+        string ftbQuestsSrc = Path.Combine(src, "ftbquests");
+        if (Directory.Exists(ftbQuestsSrc))
+        {
+            CopyDirectory(ftbQuestsSrc, Path.Combine(dst, "ftbquests"));
+        }
+        string ftbTeamsSrc = Path.Combine(src, "ftbteams");
+        if (Directory.Exists(ftbTeamsSrc))
+        {
+            CopyDirectory(ftbTeamsSrc, Path.Combine(dst, "ftbteams"));
+        }
+    }
+
+    private static string ComputeSubtreeDigest(string dir)
+    {
+        if (!Directory.Exists(dir)) return "MISSING";
+        List<string> lines = new List<string>();
+        foreach (string d in Directory.GetDirectories(dir, "*", SearchOption.AllDirectories))
+        {
+            lines.Add("D|" + d.Substring(dir.Length).TrimStart('\\', '/'));
+        }
+        foreach (string f in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+        {
+            lines.Add("F|" + f.Substring(dir.Length).TrimStart('\\', '/') + "|" + NbtReader.Sha256Hex(File.ReadAllBytes(f)));
+        }
+        lines.Sort(StringComparer.OrdinalIgnoreCase);
+        return string.Join("\n", lines.ToArray());
     }
 
     private static void CopyFileIfExists(string srcRoot, string dstRoot, string rel)

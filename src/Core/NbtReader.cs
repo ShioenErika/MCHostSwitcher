@@ -181,6 +181,12 @@ namespace MCHostSwitcher.Core
 
         public static int Skip(byte[] b, int i, int type)
         {
+            return Skip(b, i, type, 0);
+        }
+
+        private static int Skip(byte[] b, int i, int type, int depth)
+        {
+            if (depth > 128) throw new NbtException("NBT 嵌套过深，已停止读取。");
             if (i < 0 || i > b.Length)
             {
                 throw new NbtException("结构损坏：偏移越界");
@@ -234,7 +240,7 @@ namespace MCHostSwitcher.Core
                         int p = i + 5;
                         for (int k = 0; k < n; k++)
                         {
-                            p = Skip(b, p, elem);
+                            p = Skip(b, p, elem, depth + 1);
                         }
                         return p;
                     }
@@ -257,7 +263,7 @@ namespace MCHostSwitcher.Core
                             {
                                 throw new NbtException("结构损坏：子标签名越界");
                             }
-                            p = Skip(b, p + 3 + nameLen, c);
+                            p = Skip(b, p + 3 + nameLen, c, depth + 1);
                         }
                     }
                 case TagIntArray:

@@ -33,6 +33,33 @@ if ($LASTEXITCODE -ne 0) {
     throw "UnifiedTests failed with exit code $LASTEXITCODE."
 }
 
+$app = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src\App') -Filter '*.cs' |
+    Sort-Object FullName |
+    ForEach-Object { $_.FullName }
+
+Write-Host ''
+Write-Host '=== Compiling V101RegressionTests ==='
+& $csc /nologo /codepage:65001 /target:exe /platform:anycpu /main:V101RegressionTests `
+    "/out:$testOutput\V101RegressionTests.exe" `
+    /reference:System.dll `
+    /reference:System.Core.dll `
+    /reference:System.Windows.Forms.dll `
+    /reference:System.Drawing.dll `
+    /reference:System.IO.Compression.dll `
+    /reference:System.IO.Compression.FileSystem.dll `
+    $core `
+    $app `
+    (Join-Path $PSScriptRoot 'tests\V101RegressionTests.cs')
+if ($LASTEXITCODE -ne 0) {
+    throw "V101RegressionTests build failed with exit code $LASTEXITCODE."
+}
+
+Write-Host '=== Running V101RegressionTests ==='
+& "$testOutput\V101RegressionTests.exe"
+if ($LASTEXITCODE -ne 0) {
+    throw "V101RegressionTests failed with exit code $LASTEXITCODE."
+}
+
 if ([string]::IsNullOrWhiteSpace($FixturePath)) {
     Write-Host ''
     Write-Host 'SKIP: 未指定 -FixturePath，已跳过可选真实整合包集成测试'

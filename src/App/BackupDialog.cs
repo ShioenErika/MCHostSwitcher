@@ -20,13 +20,17 @@ namespace MCHostSwitcher.UI
         private readonly Label summaryLabel;
         private readonly Panel listScrollPanel;
         private readonly TableLayoutPanel listStack;
+        private readonly RoundedCardPanel detailCard;
+        private readonly Label detailTitle;
+        private readonly MaterialButton copyDetailBtn;
+        private readonly RichTextBox detailBox;
         private readonly MaterialButton restoreBtn;
-        private readonly MaterialButton deleteBtn;
         private readonly MaterialButton openBtn;
+        private readonly MaterialButton deleteBtn;
         private readonly MaterialButton closeBtn;
 
         private readonly List<BackupCardItem> cardItems = new List<BackupCardItem>();
-        private BackupRecord selectedRecord;
+        private BackupCardItem selectedItem;
         private bool mutated;
         private int loadGeneration;
 
@@ -48,12 +52,12 @@ namespace MCHostSwitcher.UI
             AutoScaleMode = AutoScaleMode.None;
             StartPosition = FormStartPosition.CenterParent;
             Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
-            int minW = Math.Min(ThemeManager.S(720), wa.Width);
-            int minH = Math.Min(ThemeManager.S(420), wa.Height);
+            int minW = Math.Min(ThemeManager.S(760), wa.Width - 16);
+            int minH = Math.Min(ThemeManager.S(500), wa.Height - 24);
             MinimumSize = new Size(minW, minH);
             Size = new Size(
-                Math.Max(minW, Math.Min(ThemeManager.S(840), (int)(wa.Width * 0.92))),
-                Math.Max(minH, Math.Min(ThemeManager.S(520), (int)(wa.Height * 0.92))));
+                Math.Max(minW, Math.Min(ThemeManager.S(900), (int)(wa.Width * 0.92))),
+                Math.Max(minH, Math.Min(ThemeManager.S(640), (int)(wa.Height * 0.92))));
             Font = ThemeManager.BodyFont;
             Padding = ThemeManager.SPad(18, 14, 18, 14);
 
@@ -61,9 +65,10 @@ namespace MCHostSwitcher.UI
             root.Dock = DockStyle.Fill;
             root.ColumnCount = 1;
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            root.RowCount = 3;
+            root.RowCount = 4;
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, ThemeManager.S(138)));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             Controls.Add(root);
 
@@ -107,6 +112,65 @@ namespace MCHostSwitcher.UI
             listScrollPanel.Controls.Add(listStack);
             root.Controls.Add(listScrollPanel, 0, 1);
 
+            // Copyable detail card
+            detailCard = new RoundedCardPanel();
+            detailCard.Dock = DockStyle.Fill;
+            detailCard.UseSubtleFill = true;
+            detailCard.Radius = 10;
+            detailCard.Padding = ThemeManager.SPad(12, 8, 12, 8);
+            detailCard.Margin = ThemeManager.SPad(0, 8, 0, 0);
+
+            TableLayoutPanel detailGrid = new TableLayoutPanel();
+            detailGrid.Dock = DockStyle.Fill;
+            detailGrid.ColumnCount = 1;
+            detailGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            detailGrid.RowCount = 2;
+            detailGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            detailGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+
+            Panel detailHead = new Panel();
+            detailHead.Dock = DockStyle.Top;
+            detailHead.Height = Math.Max(ThemeManager.S(26), ThemeManager.CaptionBoldFont.Height + ThemeManager.S(10));
+
+            copyDetailBtn = new MaterialButton();
+            copyDetailBtn.ButtonStyle = MaterialButtonStyle.Text;
+            copyDetailBtn.Font = ThemeManager.CaptionBoldFont;
+            copyDetailBtn.Text = "复制详情";
+            copyDetailBtn.FitWidth(72, 10, 24);
+            copyDetailBtn.Dock = DockStyle.Right;
+            copyDetailBtn.Click += delegate
+            {
+                if (!string.IsNullOrEmpty(detailBox.Text))
+                {
+                    Clipboard.SetText(detailBox.Text);
+                }
+            };
+            detailHead.Controls.Add(copyDetailBtn);
+
+            detailTitle = new Label();
+            detailTitle.Text = "所选记录详情与实际还原目标";
+            detailTitle.Font = ThemeManager.CaptionBoldFont;
+            detailTitle.Dock = DockStyle.Fill;
+            detailTitle.TextAlign = ContentAlignment.MiddleLeft;
+            detailHead.Controls.Add(detailTitle);
+            detailTitle.BringToFront();
+            detailGrid.Controls.Add(detailHead, 0, 0);
+
+            detailBox = new RichTextBox();
+            detailBox.Dock = DockStyle.Fill;
+            detailBox.ReadOnly = true;
+            detailBox.DetectUrls = false;
+            detailBox.BorderStyle = BorderStyle.None;
+            detailBox.Font = ThemeManager.MonoFont;
+            detailBox.ScrollBars = RichTextBoxScrollBars.Vertical;
+            detailBox.WordWrap = true;
+            detailBox.Margin = ThemeManager.SPad(0, 4, 0, 0);
+            detailGrid.Controls.Add(detailBox, 0, 1);
+
+            detailCard.Controls.Add(detailGrid);
+            root.Controls.Add(detailCard, 0, 2);
+
+            // Bottom bar: left = restore & open; right = delete (separated!) & close
             Panel bottomBar = new Panel();
             bottomBar.Dock = DockStyle.Top;
             bottomBar.AutoSize = false;
@@ -122,42 +186,50 @@ namespace MCHostSwitcher.UI
             restoreBtn.ButtonStyle = MaterialButtonStyle.Filled;
             restoreBtn.CornerRadius = 18;
             restoreBtn.Text = "还原选中备份";
-            restoreBtn.FitWidth(120, 16, 36);
+            restoreBtn.FitWidth(124, 16, 36);
             restoreBtn.Margin = ThemeManager.SPad(0, 0, 8, 0);
             restoreBtn.Enabled = false;
             leftBtns.Controls.Add(restoreBtn);
 
-            deleteBtn = new MaterialButton();
-            deleteBtn.ButtonStyle = MaterialButtonStyle.DangerOutlined;
-            deleteBtn.CornerRadius = 18;
-            deleteBtn.Text = "删除释放空间";
-            deleteBtn.FitWidth(116, 16, 36);
-            deleteBtn.Margin = ThemeManager.SPad(0, 0, 8, 0);
-            deleteBtn.Enabled = false;
-            leftBtns.Controls.Add(deleteBtn);
-
             openBtn = new MaterialButton();
-            openBtn.ButtonStyle = MaterialButtonStyle.Text;
+            openBtn.ButtonStyle = MaterialButtonStyle.Outlined;
             openBtn.CornerRadius = 18;
             openBtn.Text = "打开备份目录";
-            openBtn.FitWidth(104, 14, 36);
+            openBtn.FitWidth(116, 14, 36);
             openBtn.Margin = new Padding(0);
             openBtn.Enabled = false;
             leftBtns.Controls.Add(openBtn);
 
             bottomBar.Controls.Add(leftBtns);
 
+            FlowLayoutPanel rightBtns = new FlowLayoutPanel();
+            rightBtns.Dock = DockStyle.Right;
+            rightBtns.AutoSize = true;
+            rightBtns.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            rightBtns.WrapContents = false;
+
+            deleteBtn = new MaterialButton();
+            deleteBtn.ButtonStyle = MaterialButtonStyle.DangerOutlined;
+            deleteBtn.CornerRadius = 18;
+            deleteBtn.Text = "删除释放空间";
+            deleteBtn.FitWidth(116, 16, 36);
+            deleteBtn.Margin = ThemeManager.SPad(0, 0, 12, 0);
+            deleteBtn.Enabled = false;
+            rightBtns.Controls.Add(deleteBtn);
+
             closeBtn = new MaterialButton();
             closeBtn.ButtonStyle = MaterialButtonStyle.Outlined;
             closeBtn.CornerRadius = 18;
             closeBtn.Text = "关闭";
             closeBtn.FitWidth(82, 16, 36);
-            closeBtn.Dock = DockStyle.Right;
+            closeBtn.Margin = new Padding(0);
             closeBtn.Click += delegate { Close(); };
-            bottomBar.Controls.Add(closeBtn);
+            rightBtns.Controls.Add(closeBtn);
+
+            bottomBar.Controls.Add(rightBtns);
             bottomBar.Height = restoreBtn.Height + ThemeManager.S(10);
 
-            root.Controls.Add(bottomBar, 0, 2);
+            root.Controls.Add(bottomBar, 0, 3);
 
             if (!forLayoutTest)
             {
@@ -184,11 +256,11 @@ namespace MCHostSwitcher.UI
             if (forLayoutTest || records.Count == 0)
             {
                 if (records.Count == 0) summaryLabel.Text = "目前还没有备份记录，执行换房主或转换地图后会自动出现在这里。";
-                else summaryLabel.Text = string.Format("共 {0} 条备份（布局自检模式跳过目录大小扫描）", records.Count);
+                else summaryLabel.Text = string.Format("共 {0} 条备份（布局自检模式跳过完整性与大小扫描）", records.Count);
                 return;
             }
 
-            summaryLabel.Text = string.Format("共 {0} 条备份，正在计算占用空间…", records.Count);
+            summaryLabel.Text = string.Format("共 {0} 条备份，正在核对完整性并计算占用空间…", records.Count);
             int gen = Interlocked.Increment(ref loadGeneration);
             List<BackupRecord> snapshot = new List<BackupRecord>(records);
 
@@ -196,11 +268,13 @@ namespace MCHostSwitcher.UI
             {
                 long total = 0;
                 long[] sizes = new long[snapshot.Count];
+                BackupInspection[] inspections = new BackupInspection[snapshot.Count];
                 for (int i = 0; i < snapshot.Count; i++)
                 {
                     long sz = BackupRestoreService.ComputeDirectorySizeBytes(snapshot[i].BackupDir);
                     sizes[i] = sz;
                     total += sz;
+                    inspections[i] = restoreService.InspectRecord(snapshot[i]);
                 }
                 if (IsDisposed || !IsHandleCreated) return;
                 try
@@ -208,12 +282,23 @@ namespace MCHostSwitcher.UI
                     BeginInvoke(new MethodInvoker(delegate
                     {
                         if (IsDisposed || gen != loadGeneration) return;
+                        int restorableCount = 0;
+                        int attentionCount = 0;
                         for (int i = 0; i < cardItems.Count && i < sizes.Length; i++)
                         {
                             cardItems[i].SetSizeText(BackupRestoreService.FormatByteSize(sizes[i]));
+                            cardItems[i].ApplyInspection(inspections[i], ThemeManager.Current);
+                            if (inspections[i].HealthState == BackupHealthState.Restorable) restorableCount++;
+                            else if (inspections[i].HealthState == BackupHealthState.NeedsRecovery ||
+                                     inspections[i].HealthState == BackupHealthState.MissingOrCorrupt) attentionCount++;
                         }
-                        summaryLabel.Text = string.Format("共 {0} 条备份 · 总共占 {1}。选一条即可还原或清理。",
-                            snapshot.Count, BackupRestoreService.FormatByteSize(total));
+                        summaryLabel.Text = string.Format(
+                            "共 {0} 条备份 · 总共占 {1} · 可还原 {2} 条{3}。",
+                            snapshot.Count,
+                            BackupRestoreService.FormatByteSize(total),
+                            restorableCount,
+                            attentionCount > 0 ? (" · " + attentionCount + " 条需注意") : string.Empty);
+                        UpdateDetailAndButtons();
                     }));
                 }
                 catch (ObjectDisposedException)
@@ -233,7 +318,7 @@ namespace MCHostSwitcher.UI
             }
             listStack.RowStyles.Clear();
             cardItems.Clear();
-            selectedRecord = null;
+            selectedItem = null;
 
             ThemePalette p = ThemeManager.Current;
             if (records.Count == 0)
@@ -255,7 +340,7 @@ namespace MCHostSwitcher.UI
                 listStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
                 listStack.Controls.Add(emptyCard, 0, 0);
                 listStack.ResumeLayout(true);
-                UpdateActionButtons();
+                UpdateDetailAndButtons();
                 return;
             }
 
@@ -276,6 +361,24 @@ namespace MCHostSwitcher.UI
                 SelectCard(cardItems[0]);
             }
             ApplyTheme(p);
+        }
+
+        private static string InitialStateText(BackupRecord rec)
+        {
+            if (rec.IsRestored) return "已还原";
+            if (rec.Legacy) return "旧版待核对";
+            if (rec.Pending) return "需要恢复";
+            if (string.Equals(rec.GetFirst("Status"), "RolledBack", StringComparison.OrdinalIgnoreCase)) return "已回滚";
+            return "待检查";
+        }
+
+        private static PillVariant InitialStateVariant(BackupRecord rec)
+        {
+            if (rec.IsRestored) return PillVariant.Neutral;
+            if (rec.Legacy) return PillVariant.Warning;
+            if (rec.Pending) return PillVariant.Danger;
+            if (string.Equals(rec.GetFirst("Status"), "RolledBack", StringComparison.OrdinalIgnoreCase)) return PillVariant.Neutral;
+            return PillVariant.Info;
         }
 
         private BackupCardItem CreateCard(BackupRecord rec)
@@ -320,16 +423,16 @@ namespace MCHostSwitcher.UI
             leftPills.Controls.Add(typePill);
 
             StatusPill statePill = new StatusPill();
-            statePill.Text = rec.IsRestored ? "已还原" : "可还原";
-            statePill.Variant = rec.IsRestored ? PillVariant.Neutral : PillVariant.Success;
-            statePill.FitToText(56, 9, 22);
+            statePill.Text = InitialStateText(rec);
+            statePill.Variant = InitialStateVariant(rec);
+            statePill.FitToText(62, 10, 22);
             statePill.Margin = new Padding(0, Math.Max(0, (topRow.Height - statePill.Height) / 2), 0, 0);
             leftPills.Controls.Add(statePill);
 
             topRow.Controls.Add(leftPills);
 
             Label metaLbl = new Label();
-            metaLbl.Text = rec.Timestamp.ToString("yyyy-MM-dd HH:mm:ss") + "  ·  计算中…";
+            metaLbl.Text = rec.Timestamp.ToString("yyyy-MM-dd HH:mm:ss") + "  ·  检查中…";
             metaLbl.Font = ThemeManager.MonoFont;
             metaLbl.AutoSize = true;
             metaLbl.Dock = DockStyle.Right;
@@ -364,7 +467,7 @@ namespace MCHostSwitcher.UI
 
         private void SelectCard(BackupCardItem target)
         {
-            selectedRecord = target != null ? target.Record : null;
+            selectedItem = target;
             ThemePalette p = ThemeManager.Current;
             foreach (BackupCardItem it in cardItems)
             {
@@ -372,33 +475,73 @@ namespace MCHostSwitcher.UI
                 Color bg = it.Card.GetEffectiveFillColor(p);
                 ApplyCardFill(it, bg, p);
             }
-            UpdateActionButtons();
+            UpdateDetailAndButtons();
         }
 
-        private void UpdateActionButtons()
+        private void UpdateDetailAndButtons()
         {
-            restoreBtn.Enabled = selectedRecord != null && !selectedRecord.IsRestored;
-            deleteBtn.Enabled = selectedRecord != null;
-            openBtn.Enabled = selectedRecord != null && Directory.Exists(selectedRecord.BackupDir);
+            if (selectedItem == null)
+            {
+                restoreBtn.Enabled = false;
+                deleteBtn.Enabled = false;
+                openBtn.Enabled = false;
+                detailBox.Text = "请选择一条备份记录查看目录与完整性检查结果。";
+                return;
+            }
+
+            BackupRecord rec = selectedItem.Record;
+            BackupInspection info = selectedItem.Inspection;
+            restoreBtn.Enabled = info != null && info.CanRestore;
+            deleteBtn.Enabled = info != null ? info.CanDelete : !rec.Pending;
+            openBtn.Enabled = Directory.Exists(rec.BackupDir);
+
+            string stateLine = info != null ? info.StateLabel : InitialStateText(rec);
+            string detailLine = info != null ? info.DetailText : "正在核对创建时哈希与目标状态…";
+            detailBox.Text =
+                "状态：" + stateLine + "\r\n" +
+                "目录：" + rec.BackupDir + "\r\n\r\n" +
+                detailLine.Replace("\n", "\r\n");
         }
 
         private void OnRestoreClick(object sender, EventArgs e)
         {
-            if (selectedRecord == null) return;
-            DialogResult confirm = MessageBox.Show(
-                "确认还原这条备份？\n\n" +
-                "类型：" + selectedRecord.TypeLabel + "\n" +
-                "时间：" + selectedRecord.Timestamp.ToString("yyyy-MM-dd HH:mm:ss") + "\n" +
-                "内容：" + selectedRecord.Summary + "\n\n" +
-                "请先确认 Minecraft 已经关掉了。",
-                "确认还原",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Warning,
-                MessageBoxDefaultButton.Button2);
-            if (confirm != DialogResult.Yes) return;
+            if (selectedItem == null) return;
+            BackupRecord rec = selectedItem.Record;
+            if (WorkspaceLocator.IsMinecraftJavaRunning())
+            {
+                DialogResult warn = MessageBox.Show(
+                    this,
+                    "检测到 Minecraft (javaw.exe) 正在运行。\n还原前请先退出游戏。\n\n确认游戏未打开该存档并继续核对？",
+                    "请先关掉 MC",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2);
+                if (warn != DialogResult.Yes) return;
+            }
 
-            RestoreResult r = restoreService.RestoreBackup(selectedRecord);
-            MessageBox.Show(r.Message, r.Success ? "还原完成" : "还原失败",
+            string plan;
+            try
+            {
+                plan = BackupRestoreService.CheckRestore(rec);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "当前无法安全还原：\n\n" + ex.Message, "还原已阻止", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                RefreshBackups();
+                return;
+            }
+
+            string confirmText =
+                "类型：" + rec.TypeLabel + "\n" +
+                "时间：" + rec.Timestamp.ToString("yyyy-MM-dd HH:mm:ss") + "\n" +
+                "内容：" + rec.Summary + "\n" +
+                "备份目录：" + rec.BackupDir + "\n\n" +
+                "本次实际还原计划：\n" + plan + "\n\n" +
+                "请再次确认 Minecraft 已退出。";
+            if (!HostReviewDialog.Confirm(this, "确认还原备份", confirmText, "确认还原")) return;
+
+            RestoreResult r = restoreService.RestoreBackup(rec);
+            MessageBox.Show(this, r.Message, r.Success ? "还原完成" : "还原失败",
                 MessageBoxButtons.OK, r.Success ? MessageBoxIcon.Information : MessageBoxIcon.Error);
             if (r.Success) mutated = true;
             RefreshBackups();
@@ -406,37 +549,51 @@ namespace MCHostSwitcher.UI
 
         private void OnDeleteClick(object sender, EventArgs e)
         {
-            if (selectedRecord == null) return;
+            if (selectedItem == null) return;
+            BackupRecord rec = selectedItem.Record;
+            BackupInspection info = selectedItem.Inspection;
+            if (info != null && !info.CanDelete)
+            {
+                MessageBox.Show(this, "未完成恢复的记录禁止普通清理，请先查看日志并核对存档。", "不能删除",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
             string sizeText = BackupRestoreService.FormatByteSize(
-                BackupRestoreService.ComputeDirectorySizeBytes(selectedRecord.BackupDir));
-            DialogResult confirm = MessageBox.Show(
-                "删除后不能恢复，确定删掉这份备份吗？\n\n" +
-                "内容：" + selectedRecord.Summary + "\n" +
-                "大小：" + sizeText + "\n" +
-                "路径：" + selectedRecord.BackupDir,
-                "确认删除备份",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Warning,
-                MessageBoxDefaultButton.Button2);
-            if (confirm != DialogResult.Yes) return;
+                BackupRestoreService.ComputeDirectorySizeBytes(rec.BackupDir));
+            string extraLegacyWarning = string.Empty;
+            if (info != null && info.ExternalLegacyPaths.Count > 0)
+            {
+                extraLegacyWarning = "\n\n注意：以下旧版外部备份文件不会随本次删除被移除，请按需自行检查：\n" +
+                    string.Join("\n", info.ExternalLegacyPaths.ToArray());
+            }
+
+            string msg =
+                "删除后不能恢复，确定删掉以下备份记录目录吗？\n\n" +
+                "内容：" + rec.Summary + "\n" +
+                "预计释放空间：" + sizeText + "\n" +
+                "将删除目录：" + rec.BackupDir +
+                extraLegacyWarning +
+                "\n\n不会删除当前存档、原地图或外部导出的分享包。";
+            if (!HostReviewDialog.Confirm(this, "确认删除备份", msg, "删除释放空间")) return;
 
             try
             {
-                restoreService.DeleteBackupDirectory(workspace, selectedRecord.BackupDir);
+                restoreService.DeleteBackupDirectory(workspace, rec.BackupDir);
                 mutated = true;
                 RefreshBackups();
             }
             catch (Exception ex)
             {
-                MessageBox.Show("删除失败：" + ex.Message, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(this, "删除失败：" + ex.Message, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
         private void OnOpenClick(object sender, EventArgs e)
         {
-            if (selectedRecord != null && Directory.Exists(selectedRecord.BackupDir))
+            if (selectedItem != null && Directory.Exists(selectedItem.Record.BackupDir))
             {
-                Process.Start(new ProcessStartInfo("explorer.exe", "\"" + selectedRecord.BackupDir + "\""));
+                Process.Start(new ProcessStartInfo("explorer.exe", "\"" + selectedItem.Record.BackupDir + "\""));
             }
         }
 
@@ -462,6 +619,17 @@ namespace MCHostSwitcher.UI
             summaryLabel.ForeColor = palette.TextSecondary;
             listScrollPanel.BackColor = palette.CanvasBg;
             listStack.BackColor = palette.CanvasBg;
+
+            detailCard.ApplyTheme(palette);
+            Color dFill = detailCard.GetEffectiveFillColor(palette);
+            detailCard.Controls[0].BackColor = dFill;
+            detailCard.Controls[0].Controls[0].BackColor = dFill;
+            detailTitle.BackColor = dFill;
+            detailTitle.ForeColor = palette.TextSecondary;
+            copyDetailBtn.ApplyTheme(palette);
+            detailBox.BackColor = dFill;
+            detailBox.ForeColor = palette.TextPrimary;
+
             restoreBtn.ApplyTheme(palette);
             deleteBtn.ApplyTheme(palette);
             openBtn.ApplyTheme(palette);
@@ -482,6 +650,7 @@ namespace MCHostSwitcher.UI
             public readonly FlowLayoutPanel LeftPills;
             public readonly Label MetaLabel;
             public readonly Label SummaryLabel;
+            public BackupInspection Inspection;
 
             public BackupCardItem(BackupRecord rec, RoundedCardPanel card, StatusPill tp, StatusPill sp, FlowLayoutPanel leftPills, Label meta, Label sum)
             {
@@ -497,6 +666,31 @@ namespace MCHostSwitcher.UI
             public void SetSizeText(string sizeText)
             {
                 MetaLabel.Text = Record.Timestamp.ToString("yyyy-MM-dd HH:mm:ss") + "  ·  " + sizeText;
+            }
+
+            public void ApplyInspection(BackupInspection inspection, ThemePalette p)
+            {
+                Inspection = inspection;
+                StatePill.Text = inspection.StateLabel;
+                switch (inspection.HealthState)
+                {
+                    case BackupHealthState.Restorable:
+                        StatePill.Variant = PillVariant.Success;
+                        break;
+                    case BackupHealthState.LegacyReadOnly:
+                    case BackupHealthState.TargetConflict:
+                        StatePill.Variant = PillVariant.Warning;
+                        break;
+                    case BackupHealthState.MissingOrCorrupt:
+                    case BackupHealthState.NeedsRecovery:
+                        StatePill.Variant = PillVariant.Danger;
+                        break;
+                    default:
+                        StatePill.Variant = PillVariant.Neutral;
+                        break;
+                }
+                StatePill.FitToText(62, 10, 22);
+                StatePill.ApplyTheme(p);
             }
         }
     }

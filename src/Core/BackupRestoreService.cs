@@ -23,6 +23,11 @@ namespace MCHostSwitcher.Core
         public string ManifestPath { get; set; }
         public DateTime Timestamp { get; set; }
         public DateTime ManifestLastWriteUtc { get; set; }
+        public WorkspaceContext Workspace { get; internal set; }
+        public bool Legacy { get { return GetFirst("Schema") != "2"; } }
+        public bool IsHost { get { return Type == BackupRecordType.HostReplace || Type == BackupRecordType.HostSyncOnly; } }
+        public bool Pending { get { return !Legacy && !IsRestored && GetFirst("Status") != "Complete" && GetFirst("Status") != "RolledBack"; } }
+        public string StateText { get { return IsRestored ? "已还原" : Legacy ? "旧版 · 只读" : Pending ? "需要恢复" : GetFirst("Status") == "RolledBack" ? "已回滚" : "待检查"; } }
         public bool IsRestored { get; set; }
         public string Summary { get; set; }
         public Dictionary<string, List<string>> Entries { get; private set; }
@@ -69,6 +74,34 @@ namespace MCHostSwitcher.Core
         }
     }
 
+    public enum BackupHealthState
+    {
+        PendingCheck,
+        Restorable,
+        LegacyReadOnly,
+        MissingOrCorrupt,
+        TargetConflict,
+        NeedsRecovery,
+        RolledBack,
+        Restored
+    }
+
+    public sealed class BackupInspection
+    {
+        public BackupHealthState HealthState { get; set; }
+        public string StateLabel { get; set; }
+        public string TargetSummary { get; set; }
+        public string DetailText { get; set; }
+        public bool CanRestore { get; set; }
+        public bool CanDelete { get; set; }
+        public List<string> ExternalLegacyPaths { get; private set; }
+
+        public BackupInspection()
+        {
+            ExternalLegacyPaths = new List<string>();
+        }
+    }
+
     public sealed class RestoreResult
     {
         public bool Success { get; set; }
@@ -95,12 +128,13 @@ namespace MCHostSwitcher.Core
             HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (string root in scanRoots)
             {
-                if (!Directory.Exists(root))
+                if (!Directory.Exists(root) || !BackupPaths.Safe(root))
                 {
                     continue;
                 }
                 foreach (string dir in Directory.GetDirectories(root))
                 {
+                    if (!BackupPaths.Safe(dir)) continue;
                     string manifest = Path.Combine(dir, "backup_manifest.txt");
                     if (!File.Exists(manifest) || seen.Contains(manifest))
                     {
@@ -110,6 +144,7 @@ namespace MCHostSwitcher.Core
                     BackupRecord rec = ParseManifest(dir, manifest);
                     if (rec != null && (includeRestored || !rec.IsRestored))
                     {
+                        rec.Workspace = ctx;
                         records.Add(rec);
                     }
                 }
@@ -122,624 +157,135 @@ namespace MCHostSwitcher.Core
                 .ToList();
         }
 
-        public RestoreResult RestoreBackup(BackupRecord record)
+        public BackupInspection InspectRecord(BackupRecord record)
         {
-            RestoreResult result = new RestoreResult();
+            BackupInspection info = new BackupInspection();
             if (record == null)
             {
-                result.Message = "没有可还原的备份记录。";
-                return result;
+                info.HealthState = BackupHealthState.MissingOrCorrupt;
+                info.StateLabel = "缺件或损坏";
+                info.DetailText = "备份记录为空。";
+                info.CanRestore = false;
+                info.CanDelete = false;
+                return info;
             }
-
-            try
+            if (record.IsRestored)
             {
-                if (record.Type == BackupRecordType.HostReplace)
+                info.HealthState = BackupHealthState.Restored;
+                info.StateLabel = "已还原";
+                info.DetailText = "该记录已完成还原。备份目录内可能仍保留撤销时归档的文件。";
+                info.CanRestore = false;
+                info.CanDelete = true;
+                return info;
+            }
+            if (record.Legacy)
+            {
+                info.HealthState = BackupHealthState.LegacyReadOnly;
+                info.StateLabel = "旧版待核对";
+                info.DetailText = "旧版备份缺少创建时哈希，无法验证创建时完整性，仅支持只读查看与手动恢复。";
+                info.CanRestore = false;
+                info.CanDelete = true;
+                string[] legacyKeys = new string[] { "LevelBackupPath", "OldHostPlayerDataBackupPath" };
+                string normBackupDir = WorkspaceLocator.TrimDir(Path.GetFullPath(record.BackupDir));
+                string prefix = normBackupDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) +
+                    Path.DirectorySeparatorChar;
+                foreach (string key in legacyKeys)
                 {
-                    result = RestoreHostReplace(record);
-                }
-                else if (record.Type == BackupRecordType.HostSyncOnly)
-                {
-                    result = RestoreHostSyncOnly(record);
-                }
-                else if (record.Type == BackupRecordType.XaeroHostToGuest)
-                {
-                    result = RestoreXaeroHostToGuest(record);
-                }
-                else if (record.Type == BackupRecordType.XaeroGuestToHost)
-                {
-                    result = RestoreXaeroGuestToHost(record);
-                }
-                else if (record.Type == BackupRecordType.XaeroGuestToGuest)
-                {
-                    result = RestoreXaeroGuestToGuest(record);
-                }
-                else
-                {
-                    result.Message = "不支持的备份类型。";
-                    return result;
-                }
-
-                if (result.Success)
-                {
-                    MarkManifestRestored(record);
-                }
-                return result;
-            }
-            catch (Exception ex)
-            {
-                result.Message = "还原失败：" + ex.Message;
-                return result;
-            }
-        }
-
-        private static void MarkManifestRestored(BackupRecord record)
-        {
-            record.IsRestored = true;
-            if (string.IsNullOrEmpty(record.ManifestPath) || !File.Exists(record.ManifestPath))
-            {
-                return;
-            }
-            try
-            {
-                string existing = File.ReadAllText(record.ManifestPath, Encoding.UTF8);
-                string prefix = (existing.Length > 0 && !existing.EndsWith("\n", StringComparison.Ordinal))
-                    ? Environment.NewLine
-                    : string.Empty;
-                File.AppendAllText(
-                    record.ManifestPath,
-                    prefix + "Restored=1" + Environment.NewLine,
-                    new UTF8Encoding(false));
-            }
-            catch (Exception)
-            {
-                // 还原已成功，标记写入失败不覆盖还原结果
-            }
-        }
-
-        private static RestoreResult RestoreHostReplace(BackupRecord record)
-        {
-            RestoreResult result = new RestoreResult();
-            string worldDir = record.GetFirst("WorldDir");
-            string levelBackup = record.GetFirst("LevelBackupPath");
-            if (string.IsNullOrEmpty(worldDir) || string.IsNullOrEmpty(levelBackup) || !File.Exists(levelBackup))
-            {
-                result.Message = "找不到 level.dat 备份文件：" + levelBackup;
-                return result;
-            }
-
-            string levelPath = Path.Combine(worldDir, "level.dat");
-            byte[] backupBytes = File.ReadAllBytes(levelBackup);
-            string backupHash = NbtReader.Sha256Hex(backupBytes);
-
-            File.Copy(levelBackup, levelPath, true);
-            byte[] restoredBytes = File.ReadAllBytes(levelPath);
-            if (!string.Equals(NbtReader.Sha256Hex(restoredBytes), backupHash, StringComparison.Ordinal))
-            {
-                result.Message = "level.dat 还原后哈希校验不一致！";
-                return result;
-            }
-
-            bool synced = record.GetFirst("OldHostSyncPerformed") == "1";
-            if (synced)
-            {
-                string pdPath = record.GetFirst("OldHostPlayerDataPath");
-                string pdBackup = record.GetFirst("OldHostPlayerDataBackupPath");
-                bool created = record.GetFirst("OldHostPlayerDataCreated") == "1";
-                if (!string.IsNullOrEmpty(pdBackup) && File.Exists(pdBackup) && !string.IsNullOrEmpty(pdPath))
-                {
-                    File.Copy(pdBackup, pdPath, true);
-                }
-                else if (created && !string.IsNullOrEmpty(pdPath) && File.Exists(pdPath))
-                {
-                    File.Delete(pdPath);
-                }
-            }
-
-            result.Success = true;
-            result.Message = "已成功还原存档 " + Path.GetFileName(worldDir) + " 的 level.dat" +
-                (synced ? " 及旧房主 playerdata" : string.Empty) + "（SHA-256 校验通过）。";
-            return result;
-        }
-
-        private static RestoreResult RestoreHostSyncOnly(BackupRecord record)
-        {
-            RestoreResult result = new RestoreResult();
-            string worldDir = record.GetFirst("WorldDir");
-            string pdPath = record.GetFirst("OldHostPlayerDataPath");
-            string pdBackup = record.GetFirst("OldHostPlayerDataBackupPath");
-            bool created = record.GetFirst("OldHostPlayerDataCreated") == "1";
-
-            if (string.IsNullOrEmpty(pdPath))
-            {
-                result.Message = "备份清单缺少 OldHostPlayerDataPath。";
-                return result;
-            }
-
-            if (created)
-            {
-                if (File.Exists(pdPath))
-                {
-                    File.Delete(pdPath);
-                }
-                result.Success = true;
-                result.Message = "已成功撤销房主同步（已移除新建的 " + Path.GetFileName(pdPath) + "）。";
-                return result;
-            }
-
-            if (string.IsNullOrEmpty(pdBackup) || !File.Exists(pdBackup))
-            {
-                result.Message = "找不到原 playerdata 备份文件：" + pdBackup;
-                return result;
-            }
-
-            byte[] backupBytes = File.ReadAllBytes(pdBackup);
-            string backupHash = NbtReader.Sha256Hex(backupBytes);
-            File.Copy(pdBackup, pdPath, true);
-            byte[] restoredBytes = File.ReadAllBytes(pdPath);
-            if (!string.Equals(NbtReader.Sha256Hex(restoredBytes), backupHash, StringComparison.Ordinal))
-            {
-                result.Message = "playerdata 还原后 SHA-256 校验不一致！";
-                return result;
-            }
-
-            result.Success = true;
-            result.Message = "已成功还原存档 " + Path.GetFileName(worldDir) + " 的房主 playerdata（" +
-                Path.GetFileName(pdPath) + "，SHA-256 校验通过）。";
-            return result;
-        }
-
-        private static RestoreResult RestoreXaeroHostToGuest(BackupRecord record)
-        {
-            RestoreResult result = new RestoreResult();
-            string xaeroRoot = record.GetFirst("XaeroRoot");
-            string sourceSave = record.GetFirst("SourceSave");
-            string targetSave = record.GetFirst("TargetSave");
-            string worldId = record.GetFirst("WorldId");
-            bool hasMinimap = record.GetFirst("HasMinimap") == "1";
-            bool isCopyMode = string.Equals(record.GetFirst("OutputMode"), "Copy", StringComparison.OrdinalIgnoreCase);
-            string backupDir = record.BackupDir;
-
-            if (isCopyMode)
-            {
-                return RestoreCopyModeBackup(record, "主机→从机");
-            }
-
-            string worldMapRoot = Path.Combine(xaeroRoot, "world-map");
-            string minimapRoot = Path.Combine(xaeroRoot, "minimap");
-            string sourceWorld = Path.Combine(worldMapRoot, sourceSave);
-            string targetWorld = Path.Combine(worldMapRoot, targetSave);
-            string sourceMinimap = Path.Combine(minimapRoot, sourceSave);
-            string targetMinimap = Path.Combine(minimapRoot, targetSave);
-
-            if (!Directory.Exists(targetWorld))
-            {
-                result.Message = "找不到待还原的目标目录：" + targetWorld;
-                return result;
-            }
-            if (Directory.Exists(sourceWorld))
-            {
-                result.Message = "原存档名已存在，无法覆盖还原：" + sourceWorld;
-                return result;
-            }
-            if (hasMinimap && Directory.Exists(sourceMinimap))
-            {
-                result.Message = "原 minimap 存档名已存在，无法覆盖还原：" + sourceMinimap;
-                return result;
-            }
-
-            FileTransaction tx = new FileTransaction();
-            try
-            {
-                tx.MoveDirectory(targetWorld, sourceWorld);
-                if (hasMinimap && Directory.Exists(targetMinimap))
-                {
-                    tx.MoveDirectory(targetMinimap, sourceMinimap);
-                }
-
-                // 若曾替换已有联机空档，将其还原回 targetSave
-                string replacedWm = Path.Combine(backupDir, "replaced-target", "world-map", targetSave);
-                if (record.GetFirst("ReplacedWorldTarget") == "1" && Directory.Exists(replacedWm))
-                {
-                    tx.MoveDirectory(replacedWm, targetWorld);
-                }
-                string replacedMm = Path.Combine(backupDir, "replaced-target", "minimap", targetSave);
-                if (record.GetFirst("ReplacedMinimapTarget") == "1" && Directory.Exists(replacedMm))
-                {
-                    tx.MoveDirectory(replacedMm, targetMinimap);
-                }
-
-                // 恢复被转换的大地图维度
-                foreach (string dimName in record.GetAll("ConvertedDim"))
-                {
-                    string dimDir = Path.Combine(sourceWorld, dimName);
-                    string mwDir = Path.Combine(dimDir, "mw$" + worldId);
-                    if (Directory.Exists(mwDir))
+                    foreach (string rawPath in record.GetAll(key))
                     {
-                        MoveDirIfExists(tx, Path.Combine(mwDir, "cache"), Path.Combine(dimDir, "cache"));
-                        MoveDirIfExists(tx, Path.Combine(mwDir, "cache_1"), Path.Combine(dimDir, "cache_1"));
-                        MoveDirIfExists(tx, Path.Combine(mwDir, "caves"), Path.Combine(dimDir, "caves"));
-                        MoveFileIfExists(tx, Path.Combine(mwDir, ".lock"), Path.Combine(dimDir, ".lock"));
-                        tx.MoveDirectory(mwDir, Path.Combine(dimDir, "cm$converted"));
-                    }
-                    RestoreBackedUpFile(tx, backupDir, xaeroRoot, Path.Combine(dimDir, "dimension_config.txt"));
-                }
-
-                // 恢复离线生成的维度（移出 mw$ 与自动创建的 dimension_config.txt）
-                HashSet<string> createdDimCfgs = new HashSet<string>(
-                    record.GetAll("CreatedDimensionConfig"),
-                    StringComparer.OrdinalIgnoreCase);
-                foreach (string dimName in record.GetAll("OfflineGeneratedDim"))
-                {
-                    string dimDir = Path.Combine(sourceWorld, dimName);
-                    string mwDir = Path.Combine(dimDir, "mw$" + worldId);
-                    if (Directory.Exists(mwDir))
-                    {
-                        MoveDirIfExists(tx, Path.Combine(mwDir, "cache"), Path.Combine(dimDir, "cache"));
-                        MoveDirIfExists(tx, Path.Combine(mwDir, "cache_1"), Path.Combine(dimDir, "cache_1"));
-                        MoveDirIfExists(tx, Path.Combine(mwDir, "caves"), Path.Combine(dimDir, "caves"));
-                        MoveFileIfExists(tx, Path.Combine(mwDir, ".lock"), Path.Combine(dimDir, ".lock"));
-                        string offlineStore = Path.Combine(backupDir, "_restored_offline", dimName);
-                        tx.MoveDirectory(mwDir, offlineStore);
-                    }
-                    string dimCfg = Path.Combine(dimDir, "dimension_config.txt");
-                    if (createdDimCfgs.Contains(dimName))
-                    {
-                        if (File.Exists(dimCfg))
+                        if (string.IsNullOrWhiteSpace(rawPath)) continue;
+                        try
                         {
-                            string cfgStore = Path.Combine(backupDir, "_restored_offline", dimName + "_dimension_config.txt");
-                            tx.MoveFile(dimCfg, cfgStore);
-                        }
-                    }
-                    else
-                    {
-                        RestoreBackedUpFile(tx, backupDir, xaeroRoot, dimCfg);
-                    }
-                }
-
-                // 恢复跳过的未转换大地图维度
-                foreach (string dimName in record.GetAll("IncompleteDim"))
-                {
-                    string backedUpDim = Path.Combine(backupDir, "world-map", sourceSave, dimName);
-                    string origDim = Path.Combine(sourceWorld, dimName);
-                    if (Directory.Exists(backedUpDim) && !Directory.Exists(origDim))
-                    {
-                        tx.MoveDirectory(backedUpDim, origDim);
-                    }
-                }
-
-                RestoreBackedUpFile(tx, backupDir, xaeroRoot, Path.Combine(sourceWorld, "server_config.txt"));
-
-                // 恢复 minimap 航点与 config.txt
-                if (hasMinimap && Directory.Exists(sourceMinimap))
-                {
-                    bool filterDeath = record.GetFirst("FilterDeathWaypoints") == "1";
-                    foreach (string wpSpec in record.GetAll("MinimapWaypoint"))
-                    {
-                        string[] parts = wpSpec.Split('|');
-                        if (parts.Length != 3) continue;
-                        string dimDir = Path.Combine(sourceMinimap, parts[0]);
-                        string destFile = Path.Combine(dimDir, parts[2]);
-                        string origFile = Path.Combine(dimDir, parts[1]);
-                        MoveFileIfExists(tx, destFile, origFile);
-                        if (filterDeath)
-                        {
-                            RestoreBackedUpFile(tx, backupDir, xaeroRoot, origFile);
-                        }
-                    }
-
-                    string mmCfg = Path.Combine(sourceMinimap, "config.txt");
-                    string mmCfgBackup = Path.Combine(backupDir, "minimap", sourceSave, "config.txt");
-                    if (File.Exists(mmCfgBackup))
-                    {
-                        tx.WriteFile(mmCfg, File.ReadAllBytes(mmCfgBackup));
-                    }
-                    else if (record.GetFirst("CreatedMinimapConfig") == "1" && File.Exists(mmCfg))
-                    {
-                        File.Delete(mmCfg);
-                    }
-                }
-
-                result.Success = true;
-                result.Message = "已成功还原 Xaero 主机→从机转换：" + targetSave + " → " + sourceSave;
-                return result;
-            }
-            catch (Exception ex)
-            {
-                try { tx.Rollback(); } catch (Exception) { }
-                result.Message = "还原失败并已回滚：" + ex.Message;
-                return result;
-            }
-        }
-
-        private static RestoreResult RestoreXaeroGuestToHost(BackupRecord record)
-        {
-            RestoreResult result = new RestoreResult();
-            string xaeroRoot = record.GetFirst("XaeroRoot");
-            string sourceSave = record.GetFirst("SourceSave");
-            string targetSave = record.GetFirst("TargetSave");
-            string worldId = record.GetFirst("WorldId");
-            bool hasMinimap = record.GetFirst("HasMinimap") == "1";
-            bool isCopyMode = string.Equals(record.GetFirst("OutputMode"), "Copy", StringComparison.OrdinalIgnoreCase);
-            string backupDir = record.BackupDir;
-
-            if (isCopyMode)
-            {
-                return RestoreCopyModeBackup(record, "从机→主机");
-            }
-
-            string worldMapRoot = Path.Combine(xaeroRoot, "world-map");
-            string minimapRoot = Path.Combine(xaeroRoot, "minimap");
-            string sourceWorld = Path.Combine(worldMapRoot, sourceSave);
-            string targetWorld = Path.Combine(worldMapRoot, targetSave);
-            string sourceMinimap = Path.Combine(minimapRoot, sourceSave);
-            string targetMinimap = Path.Combine(minimapRoot, targetSave);
-
-            if (!Directory.Exists(targetWorld))
-            {
-                result.Message = "找不到待还原的目标目录：" + targetWorld;
-                return result;
-            }
-            if (Directory.Exists(sourceWorld))
-            {
-                result.Message = "原联机存档名已存在，无法覆盖还原：" + sourceWorld;
-                return result;
-            }
-            if (hasMinimap && Directory.Exists(sourceMinimap))
-            {
-                result.Message = "原联机 minimap 存档名已存在，无法覆盖还原：" + sourceMinimap;
-                return result;
-            }
-
-            FileTransaction tx = new FileTransaction();
-            try
-            {
-                tx.MoveDirectory(targetWorld, sourceWorld);
-                if (hasMinimap && Directory.Exists(targetMinimap))
-                {
-                    tx.MoveDirectory(targetMinimap, sourceMinimap);
-                }
-
-                string replacedWm = Path.Combine(backupDir, "replaced-target", "world-map", targetSave);
-                if (record.GetFirst("ReplacedWorldTarget") == "1" && Directory.Exists(replacedWm))
-                {
-                    tx.MoveDirectory(replacedWm, targetWorld);
-                }
-                string replacedMm = Path.Combine(backupDir, "replaced-target", "minimap", targetSave);
-                if (record.GetFirst("ReplacedMinimapTarget") == "1" && Directory.Exists(replacedMm))
-                {
-                    tx.MoveDirectory(replacedMm, targetMinimap);
-                }
-
-                foreach (string dimName in record.GetAll("ConvertedDim"))
-                {
-                    string dimDir = Path.Combine(sourceWorld, dimName);
-                    string mwDir = Path.Combine(dimDir, "mw$" + worldId);
-                    tx.CreateDirectory(mwDir);
-                    MoveDirIfExists(tx, Path.Combine(dimDir, "cache"), Path.Combine(mwDir, "cache"));
-                    MoveDirIfExists(tx, Path.Combine(dimDir, "cache_1"), Path.Combine(mwDir, "cache_1"));
-                    MoveDirIfExists(tx, Path.Combine(dimDir, "caves"), Path.Combine(mwDir, "caves"));
-                    MoveFileIfExists(tx, Path.Combine(dimDir, ".lock"), Path.Combine(mwDir, ".lock"));
-                    RestoreBackedUpFile(tx, backupDir, xaeroRoot, Path.Combine(dimDir, "dimension_config.txt"));
-                }
-
-                foreach (string relZip in record.GetAll("MovedZip"))
-                {
-                    string src = Path.Combine(backupDir, relZip);
-                    string dst = Path.Combine(xaeroRoot, relZip);
-                    MoveFileIfExists(tx, src, dst);
-                }
-
-                RestoreBackedUpFile(tx, backupDir, xaeroRoot, Path.Combine(sourceWorld, "server_config.txt"));
-
-                if (hasMinimap && Directory.Exists(sourceMinimap))
-                {
-                    bool filterDeath = record.GetFirst("FilterDeathWaypoints") == "1";
-                    foreach (string wpSpec in record.GetAll("MinimapWaypoint"))
-                    {
-                        string[] parts = wpSpec.Split('|');
-                        if (parts.Length != 3) continue;
-                        string dimDir = Path.Combine(sourceMinimap, parts[0]);
-                        string origFile = Path.Combine(dimDir, parts[1]);
-                        MoveFileIfExists(tx, Path.Combine(dimDir, parts[2]), origFile);
-                        if (filterDeath)
-                        {
-                            RestoreBackedUpFile(tx, backupDir, xaeroRoot, origFile);
-                        }
-                    }
-                    foreach (string relRes in record.GetAll("MovedResidual"))
-                    {
-                        MoveFileIfExists(tx, Path.Combine(backupDir, relRes), Path.Combine(xaeroRoot, relRes));
-                    }
-                    RestoreBackedUpFile(tx, backupDir, xaeroRoot, Path.Combine(sourceMinimap, "config.txt"));
-                }
-
-                result.Success = true;
-                result.Message = "已成功还原 Xaero 从机→主机转换：" + targetSave + " → " + sourceSave;
-                return result;
-            }
-            catch (Exception ex)
-            {
-                try { tx.Rollback(); } catch (Exception) { }
-                result.Message = "还原失败并已回滚：" + ex.Message;
-                return result;
-            }
-        }
-
-        private static RestoreResult RestoreXaeroGuestToGuest(BackupRecord record)
-        {
-            RestoreResult result = new RestoreResult();
-            string xaeroRoot = record.GetFirst("XaeroRoot");
-            string sourceSave = record.GetFirst("SourceSave");
-            string targetSave = record.GetFirst("TargetSave");
-            string sourceWorldId = record.GetFirst("SourceWorldId");
-            string targetWorldId = record.GetFirst("TargetWorldId");
-            if (string.IsNullOrEmpty(sourceWorldId)) sourceWorldId = record.GetFirst("WorldId");
-            if (string.IsNullOrEmpty(targetWorldId)) targetWorldId = sourceWorldId;
-            bool worldIdChanged = record.GetFirst("WorldIdChanged") == "1";
-            bool hasMinimap = record.GetFirst("HasMinimap") == "1";
-            bool filterDeath = record.GetFirst("FilterDeathWaypoints") == "1";
-            bool isCopyMode = string.Equals(record.GetFirst("OutputMode"), "Copy", StringComparison.OrdinalIgnoreCase);
-            string backupDir = record.BackupDir;
-
-            if (isCopyMode)
-            {
-                return RestoreCopyModeBackup(record, "从机换服");
-            }
-
-            string worldMapRoot = Path.Combine(xaeroRoot, "world-map");
-            string minimapRoot = Path.Combine(xaeroRoot, "minimap");
-            string sourceWorld = Path.Combine(worldMapRoot, sourceSave);
-            string targetWorld = Path.Combine(worldMapRoot, targetSave);
-            string sourceMinimap = Path.Combine(minimapRoot, sourceSave);
-            string targetMinimap = Path.Combine(minimapRoot, targetSave);
-
-            if (!Directory.Exists(targetWorld))
-            {
-                result.Message = "找不到待还原的目标目录：" + targetWorld;
-                return result;
-            }
-            if (Directory.Exists(sourceWorld))
-            {
-                result.Message = "原联机存档名已存在，无法覆盖还原：" + sourceWorld;
-                return result;
-            }
-            if (hasMinimap && Directory.Exists(sourceMinimap))
-            {
-                result.Message = "原联机 minimap 存档名已存在，无法覆盖还原：" + sourceMinimap;
-                return result;
-            }
-
-            FileTransaction tx = new FileTransaction();
-            try
-            {
-                tx.MoveDirectory(targetWorld, sourceWorld);
-                if (hasMinimap && Directory.Exists(targetMinimap))
-                {
-                    tx.MoveDirectory(targetMinimap, sourceMinimap);
-                }
-
-                string replacedWm = Path.Combine(backupDir, "replaced-target", "world-map", targetSave);
-                if (record.GetFirst("ReplacedWorldTarget") == "1" && Directory.Exists(replacedWm))
-                {
-                    tx.MoveDirectory(replacedWm, targetWorld);
-                }
-                string replacedMm = Path.Combine(backupDir, "replaced-target", "minimap", targetSave);
-                if (record.GetFirst("ReplacedMinimapTarget") == "1" && Directory.Exists(replacedMm))
-                {
-                    tx.MoveDirectory(replacedMm, targetMinimap);
-                }
-
-                if (worldIdChanged)
-                {
-                    foreach (string dimName in record.GetAll("RenamedDim"))
-                    {
-                        string dimDir = Path.Combine(sourceWorld, dimName);
-                        string newMw = Path.Combine(dimDir, "mw$" + targetWorldId);
-                        string oldMw = Path.Combine(dimDir, "mw$" + sourceWorldId);
-                        MoveDirIfExists(tx, newMw, oldMw);
-                        RestoreBackedUpFile(tx, backupDir, xaeroRoot, Path.Combine(dimDir, "dimension_config.txt"));
-                    }
-                    RestoreBackedUpFile(tx, backupDir, xaeroRoot, Path.Combine(sourceWorld, "server_config.txt"));
-                }
-
-                if (hasMinimap && Directory.Exists(sourceMinimap))
-                {
-                    if (worldIdChanged)
-                    {
-                        foreach (string wpSpec in record.GetAll("MinimapWaypoint"))
-                        {
-                            string[] parts = wpSpec.Split('|');
-                            if (parts.Length != 3) continue;
-                            string dimDir = Path.Combine(sourceMinimap, parts[0]);
-                            string destFile = Path.Combine(dimDir, parts[2]);
-                            string origFile = Path.Combine(dimDir, parts[1]);
-                            MoveFileIfExists(tx, destFile, origFile);
-                            if (filterDeath)
+                            string full = Path.GetFullPath(rawPath.Trim());
+                            bool inside = string.Equals(full, normBackupDir, StringComparison.OrdinalIgnoreCase) ||
+                                full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+                            if (!inside && File.Exists(full))
                             {
-                                RestoreBackedUpFile(tx, backupDir, xaeroRoot, origFile);
+                                info.ExternalLegacyPaths.Add(full);
                             }
                         }
-                        RestoreBackedUpFile(tx, backupDir, xaeroRoot, Path.Combine(sourceMinimap, "config.txt"));
-                    }
-                    else if (filterDeath)
-                    {
-                        foreach (string wpRel in record.GetAll("FilteredWaypoint"))
-                        {
-                            string[] parts = wpRel.Split('|');
-                            if (parts.Length != 2) continue;
-                            string origFile = Path.Combine(sourceMinimap, parts[0], parts[1]);
-                            RestoreBackedUpFile(tx, backupDir, xaeroRoot, origFile);
-                        }
+                        catch (Exception) { }
                     }
                 }
-
-                result.Success = true;
-                result.Message = "已成功还原 Xaero 从机换服迁移：" + targetSave + " → " + sourceSave;
-                return result;
+                if (info.ExternalLegacyPaths.Count > 0)
+                {
+                    info.DetailText += "\n检测到外部旧版备份文件（删除清单时不会删除它们）：\n" +
+                        string.Join("\n", info.ExternalLegacyPaths.ToArray());
+                }
+                return info;
             }
-            catch (Exception ex)
+            string status = record.GetFirst("Status");
+            if (string.Equals(status, "RolledBack", StringComparison.OrdinalIgnoreCase))
             {
-                try { tx.Rollback(); } catch (Exception) { }
-                result.Message = "还原失败并已回滚：" + ex.Message;
-                return result;
+                info.HealthState = BackupHealthState.RolledBack;
+                info.StateLabel = "已回滚";
+                info.DetailText = "该操作失败后已自动回滚，无需再还原。";
+                info.CanRestore = false;
+                info.CanDelete = true;
+                return info;
             }
-        }
-
-        private static RestoreResult RestoreCopyModeBackup(BackupRecord record, string dirLabel)
-        {
-            RestoreResult result = new RestoreResult();
-            string xaeroRoot = record.GetFirst("XaeroRoot");
-            string outputXaeroRoot = record.GetFirst("OutputXaeroRoot");
-            if (string.IsNullOrEmpty(outputXaeroRoot))
+            if (record.Pending)
             {
-                outputXaeroRoot = xaeroRoot;
+                info.HealthState = BackupHealthState.NeedsRecovery;
+                info.StateLabel = "需要恢复";
+                info.DetailText = "上次操作未完成，禁止普通清理，请先查看日志并核对存档。";
+                info.CanRestore = false;
+                info.CanDelete = false;
+                return info;
             }
-            string targetSave = record.GetFirst("TargetSave");
-            bool hasMinimap = record.GetFirst("HasMinimap") == "1";
-            string backupDir = record.BackupDir;
-
-            string targetWorld = Path.Combine(outputXaeroRoot, "world-map", targetSave);
-            string targetMinimap = Path.Combine(outputXaeroRoot, "minimap", targetSave);
-            string archiveWm = Path.Combine(backupDir, "_restored_copy_target", "world-map", targetSave);
-            string archiveMm = Path.Combine(backupDir, "_restored_copy_target", "minimap", targetSave);
-            string replacedWm = Path.Combine(backupDir, "replaced-target", "world-map", targetSave);
-            string replacedMm = Path.Combine(backupDir, "replaced-target", "minimap", targetSave);
-
-            FileTransaction tx = new FileTransaction();
             try
             {
-                if (Directory.Exists(targetWorld))
-                {
-                    tx.MoveDirectory(targetWorld, archiveWm);
-                }
-                if (hasMinimap && Directory.Exists(targetMinimap))
-                {
-                    tx.MoveDirectory(targetMinimap, archiveMm);
-                }
-
-                if (record.GetFirst("ReplacedWorldTarget") == "1" && Directory.Exists(replacedWm))
-                {
-                    tx.MoveDirectory(replacedWm, targetWorld);
-                }
-                if (record.GetFirst("ReplacedMinimapTarget") == "1" && Directory.Exists(replacedMm))
-                {
-                    tx.MoveDirectory(replacedMm, targetMinimap);
-                }
-
-                result.Success = true;
-                result.Message = "已成功还原 Xaero " + dirLabel + " 复制输出：" + targetSave +
-                    "（已移除新生成的目标目录" +
-                    (record.GetFirst("ReplacedWorldTarget") == "1" || record.GetFirst("ReplacedMinimapTarget") == "1"
-                        ? "并恢复原目标目录"
-                        : string.Empty) +
-                    "，源存档全程未改动）。";
-                return result;
+                string plan = CheckRestore(record);
+                info.HealthState = BackupHealthState.Restorable;
+                info.StateLabel = "可还原";
+                info.TargetSummary = plan;
+                info.DetailText = plan;
+                info.CanRestore = true;
+                info.CanDelete = true;
             }
             catch (Exception ex)
             {
-                try { tx.Rollback(); } catch (Exception) { }
-                result.Message = "还原失败并已回滚：" + ex.Message;
-                return result;
+                string msg = ex.Message ?? string.Empty;
+                bool corrupt = msg.IndexOf("缺件", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    msg.IndexOf("缺失", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    msg.IndexOf("损坏", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    msg.IndexOf("发生变化", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    msg.IndexOf("哈希", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    msg.IndexOf("链接", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    msg.IndexOf("不可访问", StringComparison.OrdinalIgnoreCase) >= 0;
+                info.HealthState = corrupt ? BackupHealthState.MissingOrCorrupt : BackupHealthState.TargetConflict;
+                info.StateLabel = corrupt ? "缺件或损坏" : "需核对";
+                info.DetailText = msg;
+                info.CanRestore = false;
+                info.CanDelete = true;
+            }
+            return info;
+        }
+
+        public static string CheckRestore(BackupRecord record)
+        {
+            if (record == null || record.Workspace == null || record.IsRestored)
+                throw new IOException("请刷新备份列表，重新选择记录。");
+            if (record.Legacy) throw new IOException("旧版记录无法确认原始哈希。请核对本机目录并手动恢复 level.dat、playerdata 或 world-map / minimap。");
+            if (record.GetFirst("Status") != "Complete") throw new IOException("记录不完整，请先检查操作日志。");
+            var current = ParseManifest(record.BackupDir, record.ManifestPath);
+            if (current == null || current.IsRestored || current.Type != record.Type ||
+                current.ManifestLastWriteUtc != record.ManifestLastWriteUtc)
+                throw new IOException("备份发生变化，请刷新。");
+            BackupPaths.CheckTree(record.BackupDir);
+            return record.IsHost ? HostBackup.Validate(record) : MapBackup.Check(record);
+        }
+
+        public RestoreResult RestoreBackup(BackupRecord record)
+        {
+            try
+            {
+                CheckRestore(record);
+                return record.IsHost ? HostBackup.Restore(record) : MapBackup.Restore(record);
+            }
+            catch (Exception ex)
+            {
+                return new RestoreResult { Message = "还原未完成：" + ex.Message };
             }
         }
 
@@ -847,37 +393,6 @@ namespace MCHostSwitcher.Core
             }
         }
 
-        private static void RestoreBackedUpFile(
-            FileTransaction tx,
-            string backupDir,
-            string xaeroRoot,
-            string destPath)
-        {
-            string relative = destPath.Substring(xaeroRoot.Length)
-                .TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            string backupFile = Path.Combine(backupDir, relative);
-            if (File.Exists(backupFile))
-            {
-                tx.WriteFile(destPath, File.ReadAllBytes(backupFile));
-            }
-        }
-
-        private static void MoveDirIfExists(FileTransaction tx, string src, string dst)
-        {
-            if (Directory.Exists(src) && !Directory.Exists(dst))
-            {
-                tx.MoveDirectory(src, dst);
-            }
-        }
-
-        private static void MoveFileIfExists(FileTransaction tx, string src, string dst)
-        {
-            if (File.Exists(src) && !File.Exists(dst))
-            {
-                tx.MoveFile(src, dst);
-            }
-        }
-
         private static string ShortUuid(string uuid)
         {
             if (string.IsNullOrEmpty(uuid)) return "?";
@@ -898,6 +413,11 @@ namespace MCHostSwitcher.Core
             }
             if (!string.IsNullOrEmpty(ctx.StandaloneSavePath))
             {
+                try
+                {
+                    roots.Add(HostBackup.Root(ctx.StandaloneSavePath, ctx));
+                }
+                catch (Exception) { }
                 roots.Add(WorkspaceLocator.TrimDir(Path.GetFullPath(
                     Path.Combine(ctx.StandaloneSavePath, ".mc-host-switcher-backups"))));
             }
@@ -932,7 +452,7 @@ namespace MCHostSwitcher.Core
                 }
                 string prefix = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) +
                     Path.DirectorySeparatorChar;
-                if (target.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(Path.GetDirectoryName(target), root, StringComparison.OrdinalIgnoreCase))
                 {
                     insideAllowed = true;
                     break;
@@ -946,6 +466,10 @@ namespace MCHostSwitcher.Core
 
             if (Directory.Exists(target))
             {
+                BackupPaths.CheckTree(target);
+                string path = Path.Combine(target, "backup_manifest.txt");
+                BackupRecord found = File.Exists(path) ? ParseManifest(target, path) : null;
+                if (found == null || found.Pending) throw new InvalidOperationException("记录缺失或操作中断，拒绝清理。");
                 Directory.Delete(target, true);
             }
             return !Directory.Exists(target);

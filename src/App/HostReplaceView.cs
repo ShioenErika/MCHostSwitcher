@@ -47,7 +47,9 @@ namespace MCHostSwitcher.UI
         private readonly FlowLayoutPanel actionBtnFlow;
         private readonly MaterialButton replaceBtn;
         private readonly MaterialButton syncOnlyBtn;
-        private readonly Label actionHintLabel;
+        private readonly MaterialButton restoreSelfBtn;
+        private bool writing;
+        internal Action<bool> SetBusy { get; set; }
 
         private readonly RoundedCardPanel logCard;
         private readonly Label logTitleLabel;
@@ -55,6 +57,9 @@ namespace MCHostSwitcher.UI
         private readonly MaterialButton clearLogBtn;
         private readonly RichTextBox logBox;
 
+        internal Action<string, bool> ContinueMap { get; set; }
+        internal Action<bool> OperationCompleted { get; set; }
+        internal bool? ReceivingHost { get; set; }
         internal WideDropDownComboBox WorldCombo { get { return worldCombo; } }
         internal DoubleBufferedListView PlayerListView { get { return playerList; } }
 
@@ -220,10 +225,22 @@ namespace MCHostSwitcher.UI
             playerList.Columns.Add("玩家名", ThemeManager.S(118));
             playerList.Columns.Add("账号类型", ThemeManager.S(92));
             playerList.Columns.Add("等级", ThemeManager.S(58));
-            playerList.Columns.Add("背包", ThemeManager.S(56));
+            playerList.Columns.Add("背包条目", ThemeManager.S(84));
             playerList.Columns.Add("维度", ThemeManager.S(154));
-            playerList.Columns.Add("最后活跃", ThemeManager.S(144));
+            playerList.Columns.Add("坐标", ThemeManager.S(144));
             playerList.Columns.Add("备注", ThemeManager.S(92));
+            playerList.ClientSizeChanged += delegate
+            {
+                int width = Math.Max(200, playerList.ClientSize.Width - 4);
+                int[] weights = { 18, 13, 10, 11, 18, 16, 14 };
+                int used = 0;
+                for (int i = 0; i < weights.Length; i++)
+                {
+                    int w = (i == weights.Length - 1) ? Math.Max(40, width - used) : (width * weights[i] / 100);
+                    used += w;
+                    if (playerList.Columns[i].Width != w) playerList.Columns[i].Width = w;
+                }
+            };
             listLayout.Controls.Add(playerList, 0, 0);
 
             detailStrip = new RoundedCardPanel();
@@ -287,6 +304,14 @@ namespace MCHostSwitcher.UI
             detailGrid.Controls.Add(detailMetaLabel, 0, 1);
             detailGrid.SetColumnSpan(detailMetaLabel, 3);
 
+            detailMetaLabel.Cursor = Cursors.Hand;
+            detailMetaLabel.Click += delegate
+            {
+                if (playerList.SelectedItems.Count == 0) return;
+                PlayerRecord rec = (PlayerRecord)playerList.SelectedItems[0].Tag;
+                HostReviewDialog.Confirm(this, "玩家详情", rec.DisplayName + "\n" + rec.EffectiveUuid +
+                    "\n" + detailMetaLabel.Text + "\n\n" + rec.FilePath, "关闭");
+            };
             detailStrip.Controls.Add(detailGrid);
             listLayout.Controls.Add(detailStrip, 0, 1);
             listCard.Controls.Add(listLayout);
@@ -308,29 +333,31 @@ namespace MCHostSwitcher.UI
             replaceBtn = new MaterialButton();
             replaceBtn.ButtonStyle = MaterialButtonStyle.Filled;
             replaceBtn.CornerRadius = 18;
-            replaceBtn.Text = "将选中玩家设为新房主";
-            replaceBtn.FitWidth(176, 18, 36);
+            replaceBtn.Text = "换成选中玩家";
+            replaceBtn.FitWidth(126, 14, 36);
             replaceBtn.Margin = ThemeManager.SPad(0, 2, 10, 2);
             replaceBtn.Enabled = false;
-            replaceBtn.Click += delegate { ExecuteReplaceFlow(); };
+            replaceBtn.Click += delegate { RunHostAction(HostAction.Replace); };
             actionBtnFlow.Controls.Add(replaceBtn);
 
             syncOnlyBtn = new MaterialButton();
             syncOnlyBtn.ButtonStyle = MaterialButtonStyle.Tonal;
             syncOnlyBtn.CornerRadius = 18;
-            syncOnlyBtn.Text = "仅同步当前房主到 playerdata";
-            syncOnlyBtn.FitWidth(200, 18, 36);
+            syncOnlyBtn.Text = "仅同步当前房主";
+            syncOnlyBtn.FitWidth(126, 14, 36);
             syncOnlyBtn.Margin = ThemeManager.SPad(0, 2, 12, 2);
             syncOnlyBtn.Enabled = false;
-            syncOnlyBtn.Click += delegate { ExecuteSyncOnlyFlow(); };
+            syncOnlyBtn.Click += delegate { RunHostAction(HostAction.Sync); };
             actionBtnFlow.Controls.Add(syncOnlyBtn);
 
-            actionHintLabel = new Label();
-            actionHintLabel.Text = "替换前自动备份并校验；传独立服前可点中间按钮同步房主进度。";
-            actionHintLabel.Font = ThemeManager.CaptionFont;
-            actionHintLabel.AutoSize = true;
-            actionHintLabel.Margin = new Padding(0, Math.Max(0, (replaceBtn.Height - ThemeManager.CaptionFont.Height) / 2), 0, 0);
-            actionBtnFlow.Controls.Add(actionHintLabel);
+            restoreSelfBtn = new MaterialButton();
+            restoreSelfBtn.ButtonStyle = MaterialButtonStyle.Outlined;
+            restoreSelfBtn.Text = "从玩家文件恢复当前房主";
+            restoreSelfBtn.FitWidth(184, 14, 36);
+            restoreSelfBtn.Enabled = false;
+            restoreSelfBtn.Margin = ThemeManager.SPad(0, 2, 10, 2);
+            restoreSelfBtn.Click += delegate { RunHostAction(HostAction.RestoreSelf); };
+            actionBtnFlow.Controls.Add(restoreSelfBtn);
 
             actionBar.Controls.Add(actionBtnFlow);
             actionBar.Height = replaceBtn.Height + ThemeManager.S(16);
@@ -421,7 +448,9 @@ namespace MCHostSwitcher.UI
 
         public void LoadWorkspace(WorkspaceContext ctx, List<string> worldPaths, bool syncForTest)
         {
+            InvalidatePreview(true);
             workspace = ctx ?? new WorkspaceContext();
+            searchText.Clear();
             string prevWorld = worldCombo.SelectedItem as string;
 
             suppressWorldSelection = true;
@@ -471,8 +500,19 @@ namespace MCHostSwitcher.UI
             }
         }
 
+        private void InvalidatePreview(bool clearLog)
+        {
+            Interlocked.Increment(ref inspectGeneration);
+            currentSnapshot = null;
+            playerList.Items.Clear();
+            replaceBtn.Enabled = syncOnlyBtn.Enabled = restoreSelfBtn.Enabled = false;
+            if (clearLog) logBox.Clear();
+            UpdateDetailStrip();
+        }
+
         internal void InspectSelectedWorldSync(bool clearLog)
         {
+            InvalidatePreview(clearLog);
             string worldDir = worldCombo.SelectedItem as string;
             if (string.IsNullOrEmpty(worldDir)) return;
             WorldHostSnapshot snap = hostService.InspectWorld(worldDir, workspace);
@@ -481,9 +521,11 @@ namespace MCHostSwitcher.UI
 
         private void InspectSelectedWorldAsync(bool clearLog)
         {
+            InvalidatePreview(clearLog);
             string worldDir = worldCombo.SelectedItem as string;
             if (string.IsNullOrEmpty(worldDir)) return;
-            int gen = Interlocked.Increment(ref inspectGeneration);
+            int gen = inspectGeneration;
+            if (!IsHandleCreated) { IntPtr handle = Handle; }
             WorkspaceContext ctxCopy = workspace;
             hostInfoLabel.Text = "正在读取存档玩家数据…";
             SetSyncPill("读取中", PillVariant.Info);
@@ -496,11 +538,12 @@ namespace MCHostSwitcher.UI
                 {
                     BeginInvoke(new MethodInvoker(delegate
                     {
-                        if (IsDisposed || gen != inspectGeneration) return;
+                        if (IsDisposed || gen != inspectGeneration || ctxCopy != workspace ||
+                            !string.Equals(worldDir, worldCombo.SelectedItem as string, StringComparison.OrdinalIgnoreCase)) return;
                         ApplyWorldSnapshot(snap, clearLog);
                     }));
                 }
-                catch (ObjectDisposedException)
+                catch (InvalidOperationException)
                 {
                 }
             });
@@ -535,7 +578,7 @@ namespace MCHostSwitcher.UI
 
             if (snap.NeedsOldHostSyncPrompt)
             {
-                SetSyncPill("旧房主进度有差异，建议同步", PillVariant.Warning);
+                SetSyncPill(snap.OldHostPlayerDataExists ? (snap.OldHostPlayerDataSummary == null ? "玩家文件损坏" : "两份进度不同") : "可新建玩家文件", PillVariant.Warning);
             }
             else if (snap.OldHostSyncStatus == OldHostSyncStatus.Matches)
             {
@@ -547,18 +590,20 @@ namespace MCHostSwitcher.UI
             }
 
             PopulatePlayerList();
-            replaceBtn.Enabled = snap.Players.Count > 0;
+            restoreSelfBtn.Enabled = snap.NeedsOldHostSyncPrompt && snap.OldHostPlayerDataSummary != null;
             bool canSyncOnly = snap.HasPlayerTag && !string.IsNullOrEmpty(snap.HostUuid);
-            syncOnlyBtn.Enabled = canSyncOnly;
+            syncOnlyBtn.Enabled = canSyncOnly && snap.NeedsOldHostSyncPrompt;
             syncOnlyBtn.ButtonStyle = (canSyncOnly && snap.NeedsOldHostSyncPrompt)
                 ? MaterialButtonStyle.WarningTonal
                 : MaterialButtonStyle.Tonal;
 
             AppendLog("已读取存档：" + snap.WorldName + "（共 " + snap.Players.Count + " 个玩家文件，已匹配 " +
                 snap.NameCacheCount + " 条玩家名缓存）", p.Primary, false);
+            if (snap.Players.Count == 0)
+                AppendLog("没有玩家文件。可将有效的本地主机进度单独同步为第一份玩家文件。", p.TextSecondary, false);
             if (snap.NeedsOldHostSyncPrompt)
             {
-                AppendLog("提示：" + snap.OldHostSyncDescription + "，建议先同步到 playerdata，避免旧房主下次连服回档。", p.Warning, false);
+                AppendLog("提示：" + snap.OldHostSyncDescription + "。", p.Warning, false);
             }
         }
 
@@ -594,7 +639,7 @@ namespace MCHostSwitcher.UI
                     item.SubItems.Add(rec.HasXpLevel ? ("Lv." + rec.XpLevel) : "-");
                     item.SubItems.Add(rec.HasInventory ? rec.InventoryCount.ToString() : "-");
                     item.SubItems.Add(rec.Dimension);
-                    item.SubItems.Add(rec.Modified.ToString("yyyy-MM-dd HH:mm"));
+                    item.SubItems.Add(rec.FormatPos());
                     item.SubItems.Add(rec.FormatNote());
                     item.Tag = rec;
                     playerList.Items.Add(item);
@@ -606,7 +651,7 @@ namespace MCHostSwitcher.UI
                 }
             }
             if (selectIdx >= 0) playerList.Items[selectIdx].Selected = true;
-            else if (playerList.Items.Count > 0) playerList.Items[0].Selected = true;
+
             playerList.EndUpdate();
             UpdateDetailStrip();
         }
@@ -616,10 +661,12 @@ namespace MCHostSwitcher.UI
             PlayerRecord sel = playerList.SelectedItems.Count > 0
                 ? playerList.SelectedItems[0].Tag as PlayerRecord
                 : null;
+            replaceBtn.Enabled = !writing && currentSnapshot != null && currentSnapshot.Errors.Count == 0 &&
+                sel != null && sel.ParseOk && !sel.IsCurrentHost;
             if (sel == null)
             {
                 detailUuidValue.Text = "在上方列表中点选一名玩家查看完整信息";
-                detailMetaLabel.Text = "维度：-   |   坐标：-   |   文件：-";
+                detailMetaLabel.Text = "名称与账号类型仅供参考。请核对 UUID，背包条目数不等于物品总数。";
                 tip.SetToolTip(detailMetaLabel, string.Empty);
                 copyUuidBtn.Enabled = false;
                 return;
@@ -630,6 +677,9 @@ namespace MCHostSwitcher.UI
                 string.IsNullOrEmpty(sel.Dimension) ? "-" : sel.Dimension,
                 sel.FormatPos(),
                 sel.FilePath);
+            if (!sel.ParseOk) meta = sel.Problem + " " + sel.FilePath;
+            else if (sel.IsCurrentHost) meta = "你已是当前房主，无需替换。 " + meta;
+            else if (FindSameNameOtherAccounts(currentSnapshot, sel).Count > 0) meta = "存在同名玩家，请核对 UUID。 " + meta;
             detailMetaLabel.Text = meta;
             tip.SetToolTip(detailMetaLabel, meta);
             tip.SetToolTip(detailUuidValue, sel.EffectiveUuid);
@@ -646,201 +696,135 @@ namespace MCHostSwitcher.UI
             ShowToast("已复制 UUID：" + sel.EffectiveUuid, PillVariant.Success);
         }
 
-        private void ExecuteReplaceFlow()
+        private void RunHostAction(HostAction action)
         {
-            if (currentSnapshot == null || playerList.SelectedItems.Count == 0)
+            WorldHostSnapshot s = currentSnapshot;
+            if (writing || s == null || s.Errors.Count != 0) return;
+            bool replace = action == HostAction.Replace;
+            bool self = action == HostAction.RestoreSelf;
+            PlayerRecord target = replace && playerList.SelectedItems.Count == 1 ?
+                (PlayerRecord)playerList.SelectedItems[0].Tag : null;
+            if (replace && (target == null || !target.ParseOk || target.IsCurrentHost)) return;
+            if (WorkspaceLocator.IsMinecraftJavaRunning() &&
+                MessageBox.Show(this, "检测到 Java 游戏进程。请先退出游戏。确认该世界未使用并继续核对？",
+                    "检查游戏占用", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+
+            HostReplaceOptions o = new HostReplaceOptions { Action = action, WorldDir = s.WorldDir,
+                Workspace = workspace, Preview = s, TargetPlayerFilePath = replace ? target.FilePath : null };
+            if (self)
             {
-                ShowToast("请先在列表里选一名玩家", PillVariant.Warning);
-                return;
+                if (s.OldHostPlayerDataSummary == null || !s.NeedsOldHostSyncPrompt) return;
+                o.ConfirmRestoreSelf = HostReviewDialog.Confirm(this, "从玩家文件恢复当前房主",
+                    "仍由当前房主使用本地世界。将用玩家文件覆盖本地主机进度。\n" + s.HostUuid +
+                    "\n\n当前本地\n" + HostReplaceService.FormatPlayerSummaryLine(s.HostPlayerSummary) +
+                    "\n\n将恢复为\n" + HostReplaceService.FormatPlayerSummaryLine(s.OldHostPlayerDataSummary), "继续核对");
+                if (!o.ConfirmRestoreSelf) return;
             }
-
-            PlayerRecord selected = playerList.SelectedItems[0].Tag as PlayerRecord;
-            if (selected == null || !selected.ParseOk)
+            else if (s.NeedsOldHostSyncPrompt)
             {
-                MessageBox.Show("这个玩家文件损坏或无法读取，已停止操作。", "无法读取",
-                    MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return;
-            }
-
-            if (WorkspaceLocator.IsMinecraftJavaRunning())
-            {
-                DialogResult javaWarn = MessageBox.Show(
-                    "检测到 Minecraft (javaw.exe) 正在运行。\n没关游戏就改 level.dat 可能会坏档。\n\n建议选「否」，关掉游戏后再试。确定继续吗？",
-                    "请先关掉 MC",
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Warning,
-                    MessageBoxDefaultButton.Button2);
-                if (javaWarn != DialogResult.Yes) return;
-            }
-
-            bool allowUuidMismatch = false;
-            if (!selected.FileMatchesInnerUuid)
-            {
-                DialogResult r = MessageBox.Show(
-                    "这个玩家文件里的 UUID 和文件名对不上：\n文件名：" + selected.FileUuid +
-                    "\n文件内：" + selected.InnerUuid + "\n\n确定仍要继续吗？",
-                    "UUID 对不上",
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Warning,
-                    MessageBoxDefaultButton.Button2);
-                if (r != DialogResult.Yes) return;
-                allowUuidMismatch = true;
-            }
-
-            bool allowDvMismatch = false;
-            if (selected.DataVersion > 0 && currentSnapshot.DataVersion > 0 &&
-                selected.DataVersion != currentSnapshot.DataVersion)
-            {
-                DialogResult r = MessageBox.Show(
-                    "玩家数据版本 (" + selected.DataVersion + ") 和存档版本 (" +
-                    currentSnapshot.DataVersion + ") 不一样。\n\n确定仍要继续吗？",
-                    "数据版本不一致",
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Warning,
-                    MessageBoxDefaultButton.Button2);
-                if (r != DialogResult.Yes) return;
-                allowDvMismatch = true;
-            }
-
-            bool syncOldHost = false;
-            bool isDifferentPlayer = string.IsNullOrEmpty(currentSnapshot.HostUuid) ||
-                !string.Equals(selected.EffectiveUuid, currentSnapshot.HostUuid, StringComparison.OrdinalIgnoreCase);
-
-            if (isDifferentPlayer && currentSnapshot.NeedsOldHostSyncPrompt)
-            {
-                string compareText = BuildOldHostComparisonText(currentSnapshot);
-                DialogResult syncAsk = MessageBox.Show(
-                    "旧房主两份存档进度不一样（" + currentSnapshot.OldHostSyncDescription + "）：\n\n" +
-                    compareText + "\n\n" +
-                    "点「是」：同步最新进度并继续（先把原 playerdata 备份，再用 level.dat 覆盖它，防止旧房主下次连服时回档）\n" +
-                    "点「否」：不改旧 playerdata，只换房主\n" +
-                    "点「取消」：先不动",
-                    "同步旧房主进度",
-                    MessageBoxButtons.YesNoCancel,
-                    MessageBoxIcon.Question,
-                    MessageBoxDefaultButton.Button1);
-                if (syncAsk == DialogResult.Cancel) return;
-                syncOldHost = (syncAsk == DialogResult.Yes);
-            }
-
-            List<PlayerRecord> sameNameOthers = FindSameNameOtherAccounts(currentSnapshot, selected);
-            string dupWarning = string.Empty;
-            if (sameNameOthers.Count > 0)
-            {
-                StringBuilder dsb = new StringBuilder();
-                dsb.AppendLine("提醒：存档里有同名但不同 UUID 的其他账号：");
-                foreach (PlayerRecord other in sameNameOthers)
+                if (s.OldHostPlayerDataSummary != null)
                 {
-                    dsb.AppendLine("  • " + other.DisplayName + "（" + other.UuidVersionLabel + "）" + other.EffectiveUuid +
-                        (other.HasXpLevel ? ("  Lv." + other.XpLevel) : string.Empty));
+                    using (var dialog = HostReviewDialog.Comparison(s, target))
+                    {
+                        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                        o.SyncOldHostToPlayerData = dialog.KeepLocal;
+                    }
+                    if (!replace && !o.SyncOldHostToPlayerData)
+                    {
+                        string keepMsg = "保留现有玩家文件，尚未换主。双方文件仍可能不同，请告知朋友你保留了玩家文件，对方换主时请按相同来源确认。没有写入或创建备份。";
+                        AppendLog(keepMsg, ThemeManager.Current.TextPrimary, true);
+                        ShowToast("保留现有玩家文件，尚未换主", PillVariant.Info);
+                        return;
+                    }
                 }
-                dsb.AppendLine("请核对启动器的正版 / 离线登录方式和你要选的号一致，别选反了。");
-                dsb.AppendLine();
-                dupWarning = dsb.ToString();
+                else
+                {
+                    if (s.OldHostPlayerDataExists)
+                    {
+                        o.ConfirmRepair = HostReviewDialog.Confirm(this, "玩家文件损坏",
+                            "不能使用损坏的进度。是否保留损坏原件并用本地主机进度修复？\n\n" +
+                            s.OldHostPlayerDataPath + "\n\n" + HostReplaceService.FormatPlayerSummaryLine(s.HostPlayerSummary),
+                            "允许修复并继续");
+                        if (!o.ConfirmRepair) return;
+                    }
+                    o.SyncOldHostToPlayerData = true;
+                }
             }
 
-            DialogResult confirm = MessageBox.Show(
-                dupWarning +
-                "把存档「" + currentSnapshot.WorldName + "」的新房主改成：\n\n" +
-                "玩家：" + selected.DisplayName + "（" + selected.UuidVersionLabel + "）\n" +
-                "UUID：" + selected.EffectiveUuid + "\n" +
-                "同时同步旧房主 playerdata：" + (syncOldHost ? "是（先备份再覆盖）" : "否") + "\n\n" +
-                "修改前会自动备份 level.dat 并回读校验。",
-                "确认换房主",
-                MessageBoxButtons.YesNo,
-                sameNameOthers.Count > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Question,
-                MessageBoxDefaultButton.Button1);
-            if (confirm != DialogResult.Yes) return;
+            int dv = s.DataVersion;
+            int local = s.HostPlayerSummary == null ? -1 : s.HostPlayerSummary.DataVersion;
+            int old = s.OldHostPlayerDataSummary == null ? -1 : s.OldHostPlayerDataSummary.DataVersion;
+            int next = target == null ? -1 : target.DataVersion;
+            if (dv > 0 && ((local > 0 && local != dv) || (old > 0 && old != dv) || (next > 0 && next != dv)))
+            {
+                o.AllowDataVersionMismatch = HostReviewDialog.Confirm(this, "数据版本不同",
+                    "世界 " + dv + (local > 0 ? "\n本地主机 " + local : "") + (old > 0 ? "\n当前房主文件 " + old : "") +
+                    (next > 0 ? "\n新房主文件 " + next : "") + "\n\n工具不会升级或降级角色数据。确认整合包兼容后再继续。", "我已核对");
+                if (!o.AllowDataVersionMismatch) return;
+            }
 
-            HostReplaceOptions options = new HostReplaceOptions();
-            options.WorldDir = currentSnapshot.WorldDir;
-            options.TargetPlayerFilePath = selected.FilePath;
-            options.SyncOldHostToPlayerData = syncOldHost;
-            options.AllowUuidMismatch = allowUuidMismatch;
-            options.AllowDataVersionMismatch = allowDvMismatch;
-            options.Workspace = workspace;
+            string title = replace ? "确认换主" : self ? "确认恢复本人进度" : "确认仅同步当前房主";
+            var plan = new StringBuilder();
+            if (replace)
+            {
+                if (FindSameNameOtherAccounts(s, target).Count > 0 ||
+                    (!string.IsNullOrEmpty(target.PlayerName) && string.Equals(target.PlayerName, s.HostName, StringComparison.OrdinalIgnoreCase)))
+                    plan.AppendLine("存在同名玩家。请按完整 UUID 核对账号。");
+                plan.AppendLine("新房主 " + target.DisplayName + "   " + target.FileUuid);
+                plan.AppendLine("只读取新房主文件，不修改它\n" + target.FilePath);
+                plan.AppendLine(HostReplaceService.FormatPlayerSummaryLine(target.Summary));
+            }
+            if (s.HasPlayerTag)
+            {
+                plan.AppendLine("\n当前房主 " + s.HostName + "   " + s.HostUuid);
+                plan.AppendLine((o.SyncOldHostToPlayerData ?
+                    s.OldHostPlayerDataExists ? "用本地主机进度覆盖 " : "新建玩家文件 " :
+                    self ? "读取并保留 " : "保留玩家文件 ") + s.OldHostPlayerDataPath);
+            }
+            plan.AppendLine("\n" + (self ? "将玩家文件写回当前房主 " : !replace ? "只读，尚未换主 " :
+                s.HasPlayerTag ? "将新房主角色写入 " : "新建 Data.Player ") + s.LevelPath);
+            plan.AppendLine("\n写入前备份世界元数据与已有的当前房主玩家文件。成就、统计、FTB 任务和队长身份不变。");
+            if (!HostReviewDialog.Confirm(this, title, plan.ToString(), title) || s != currentSnapshot) return;
 
-            HostReplaceResult result = hostService.ExecuteReplace(options);
-            ThemePalette p = ThemeManager.Current;
+            writing = true;
+            Enabled = false;
+            if (SetBusy != null) SetBusy(true);
+            HostReplaceResult result;
+            try
+            {
+                hostInfoLabel.Text = "正在备份、写入并核验…";
+                Refresh();
+                result = hostService.ExecuteReplace(o);
+            }
+            finally
+            {
+                writing = false;
+                Enabled = true;
+                if (SetBusy != null) SetBusy(false);
+            }
             logBox.Clear();
             foreach (string line in result.Log)
-            {
-                AppendLog(line, result.Success ? p.TextPrimary : p.Danger, false);
-            }
+                AppendLog(line, result.Success ? ThemeManager.Current.TextPrimary : ThemeManager.Current.Danger, false);
+            bool navigate = false;
             if (result.Success && result.Verified)
             {
-                AppendLog("✓ 换房主完成，已通过校验。备份位置：" + result.LevelBackupPath, p.Success, true);
-                ShowToast("换房主完成，已自动备份并校验通过", PillVariant.Success);
-            }
-            else if (result.Success)
-            {
-                AppendLog("! 写入完成但校验异常，请去「备份管理」还原。", p.Danger, true);
-                MessageBox.Show("写入完成，但校验发现异常。\n" + result.VerificationDetail + "\n建议去「备份管理」还原。",
-                    "校验异常", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-            else
-            {
-                ShowToast("换房主失败，请看底部记录", PillVariant.Danger);
-            }
-
-            InspectSelectedWorldAsync(false);
-            if (workspaceChangedCallback != null) workspaceChangedCallback();
-        }
-
-        private void ExecuteSyncOnlyFlow()
-        {
-            if (currentSnapshot == null) return;
-            if (!currentSnapshot.HasPlayerTag || string.IsNullOrEmpty(currentSnapshot.HostUuid))
-            {
-                ShowToast("level.dat 里没有可同步的房主数据", PillVariant.Warning);
-                return;
-            }
-            if (!currentSnapshot.NeedsOldHostSyncPrompt)
-            {
-                ShowToast("房主两份进度已经一致，不用同步", PillVariant.Info);
-                return;
-            }
-            if (WorkspaceLocator.IsMinecraftJavaRunning())
-            {
-                DialogResult javaWarn = MessageBox.Show(
-                    "检测到 Minecraft (javaw.exe) 正在运行，建议先关游戏再操作。\n\n确定仍要继续吗？",
-                    "请先关掉 MC",
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Warning,
-                    MessageBoxDefaultButton.Button2);
-                if (javaWarn != DialogResult.Yes) return;
-            }
-
-            string compareText = BuildOldHostComparisonText(currentSnapshot);
-            DialogResult confirm = MessageBox.Show(
-                "要把当前房主在 level.dat 里的最新进度同步到 playerdata（不换房主，传独立服前推荐）：\n\n" +
-                compareText + "\n\n" +
-                "点「是」：先备份原 playerdata，再用最新进度覆盖 playerdata/" + currentSnapshot.HostUuid + ".dat。",
-                "确认同步房主进度",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Question,
-                MessageBoxDefaultButton.Button1);
-            if (confirm != DialogResult.Yes) return;
-
-            HostReplaceResult res = hostService.SyncCurrentHostToPlayerData(currentSnapshot.WorldDir, workspace, null);
-            ThemePalette p = ThemeManager.Current;
-            logBox.Clear();
-            foreach (string line in res.Log)
-            {
-                AppendLog(line, res.Success ? p.TextPrimary : p.Danger, false);
-            }
-            if (res.Success && res.Verified)
-            {
-                AppendLog("✓ 已同步房主进度到 playerdata，并校验通过。", p.Success, true);
-                ShowToast("已同步房主进度，可以放心打包/传独立服", PillVariant.Success);
+                string done = replace ? "已换主" : self ? "已恢复本人进度" : "仅同步完成，尚未换主";
+                string hostLabel = (string.IsNullOrEmpty(s.HostName) ? "当前房主" : s.HostName) +
+                    (string.IsNullOrEmpty(s.HostUuid) ? string.Empty : (" (" + s.HostUuid + ")"));
+                string targetLabel = target == null ? hostLabel : (target.DisplayName + " (" + target.FileUuid + ")");
+                AppendLog(done, ThemeManager.Current.Success, true);
+                navigate = HostReviewDialog.Complete(this, action, s.WorldDir, result.ManifestBackupDir,
+                    hostLabel, targetLabel, ContinueMap != null && workspace.HasXaero);
             }
             else
             {
-                ShowToast("同步失败，请看底部记录", PillVariant.Danger);
+                MessageBox.Show(this, string.Join("\n", result.Log), "未完成操作", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
-
             InspectSelectedWorldAsync(false);
-            if (workspaceChangedCallback != null) workspaceChangedCallback();
+            if (result.Success && OperationCompleted != null) OperationCompleted(replace);
+            if (navigate) ContinueMap(s.WorldDir, ReceivingHost ?? (replace || self));
+            else if (result.Success && OperationCompleted == null && workspaceChangedCallback != null) workspaceChangedCallback();
         }
 
         private void LoadManualUserCacheFlow()
@@ -858,28 +842,6 @@ namespace MCHostSwitcher.UI
                     ShowToast("已加载 " + Path.GetFileName(dlg.FileName), PillVariant.Info);
                 }
             }
-        }
-
-        private static string BuildOldHostComparisonText(WorldHostSnapshot snap)
-        {
-            StringBuilder sb = new StringBuilder();
-            string hostLabel = string.IsNullOrEmpty(snap.HostName) ? snap.HostUuid : (snap.HostName + " / " + snap.HostUuid);
-            sb.AppendLine("当前房主：" + hostLabel);
-            sb.AppendLine("1) level.dat（现在进单人时的进度）");
-            sb.AppendLine("   时间：" + snap.LevelDatModified.ToString("yyyy-MM-dd HH:mm:ss"));
-            sb.AppendLine("   " + HostReplaceService.FormatPlayerSummaryLine(snap.HostPlayerSummary));
-            string pdFileName = Path.GetFileName(snap.OldHostPlayerDataPath ?? (snap.HostUuid + ".dat"));
-            sb.AppendLine("2) playerdata/" + pdFileName + "（下次连服时的进度）");
-            if (!snap.OldHostPlayerDataExists)
-            {
-                sb.AppendLine("   状态：文件不存在（同步时会新建）");
-            }
-            else
-            {
-                sb.AppendLine("   时间：" + snap.OldHostPlayerDataModified.ToString("yyyy-MM-dd HH:mm:ss"));
-                sb.AppendLine("   " + HostReplaceService.FormatPlayerSummaryLine(snap.OldHostPlayerDataSummary));
-            }
-            return sb.ToString().TrimEnd();
         }
 
         private static List<PlayerRecord> FindSameNameOtherAccounts(WorldHostSnapshot snap, PlayerRecord selected)
@@ -1047,8 +1009,7 @@ namespace MCHostSwitcher.UI
             actionBtnFlow.BackColor = palette.CanvasBg;
             replaceBtn.ApplyTheme(palette);
             syncOnlyBtn.ApplyTheme(palette);
-            actionHintLabel.BackColor = palette.CanvasBg;
-            actionHintLabel.ForeColor = palette.TextSecondary;
+            restoreSelfBtn.ApplyTheme(palette);
 
             logCard.ApplyTheme(palette);
             Color lgFill = logCard.GetEffectiveFillColor(palette);

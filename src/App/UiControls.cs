@@ -807,6 +807,7 @@ namespace MCHostSwitcher.UI
         {
             BackColor = palette.InputBg;
             ForeColor = palette.TextPrimary;
+            FlatStyle = palette.IsDark ? FlatStyle.Flat : FlatStyle.Standard;
             Invalidate();
         }
 

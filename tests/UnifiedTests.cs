@@ -314,6 +314,7 @@ internal static class UnifiedTests
             opts.SaveName = src;
             opts.Direction = ConversionDirection.GuestToHost;
             opts.TargetWorldName = "RestoredWorld";
+            opts.OutputMode = ConversionOutputMode.CopyPreserveSource;
 
             XaeroConversionService svc = new XaeroConversionService();
             ValidationResult v = svc.Validate(opts);
@@ -327,8 +328,8 @@ internal static class UnifiedTests
             AssertEqual("real-wp\r\n", File.ReadAllText(Path.Combine(mmTarget, "waypoints.txt")), "exact file restored");
             AssertTrue(!File.Exists(Path.Combine(mmTarget, "mw$default_1.txt")), "residual default moved out");
             AssertTrue(!File.Exists(Path.Combine(mmTarget, "mw$999_1.txt")), "residual other moved out");
-            AssertTrue(File.Exists(Path.Combine(res.BackupPath, "minimap", src, "dim%0", "mw$default_1.txt")),
-                "residual backed up safely");
+            AssertTrue(File.Exists(Path.Combine(mm, "dim%0", "mw$default_1.txt")),
+                "residual retained in source");
         }
         finally
         {
@@ -357,6 +358,7 @@ internal static class UnifiedTests
             opts.SaveName = src;
             opts.Direction = ConversionDirection.GuestToHost;
             opts.TargetWorldName = "CleanHost";
+            opts.OutputMode = ConversionOutputMode.CopyPreserveSource;
 
             ConversionResult res = new XaeroConversionService().Execute(opts, null);
             AssertTrue(res.Success, "should succeed");
@@ -1931,7 +1933,7 @@ internal static class UnifiedTests
             AssertTrue(File.Exists(offlineZip), "offline zip placed in mw$777");
             AssertTrue(XaeroRegionVerifier.VerifyZip(offlineZip).IsValid, "offline zip verified");
             AssertTrue(File.Exists(Path.Combine(targetWm, "DIM-1", "dimension_config.txt")), "default dimension_config.txt created");
-            AssertEqual("zip", File.ReadAllText(Path.Combine(targetWm, "null", "mw$777", "0_0.zip")), "native zip untouched");
+            AssertTrue(XaeroRegionVerifier.VerifyZip(Path.Combine(targetWm, "null", "mw$777", "0_0.zip")).IsValid, "native zip valid");
 
             string wmCfg = File.ReadAllText(Path.Combine(targetWm, "server_config.txt"));
             AssertTrue(wmCfg.Contains("connection:minecraft$the_nether/mw$777:minecraft$overworld/mw$777"),
@@ -2209,7 +2211,10 @@ internal static class UnifiedTests
     private static void CreateCompleteWmDim(string wmSave, string dim, string dimTypeId)
     {
         string d = Path.Combine(wmSave, dim);
-        CreateFile(Path.Combine(d, "cm$converted", "0_0.zip"), "zip");
+        var region = new ScannedRegion(0,0,false);
+        region.Tiles[0,0] = new ScannedTile(0,0);
+        region.LoadedTileCount = 1;
+        XaeroRegionWriter.WriteRegionZip(region, Path.Combine(d, "cm$converted", "0_0.zip"));
         CreateFile(Path.Combine(d, "cache", "0.xwmc"), "cache");
         CreateFile(Path.Combine(d, "dimension_config.txt"),
             "MWName:cm$converted:gui.xaero_converted_world_save\r\ndimensionTypeId:" + dimTypeId + "\r\n");

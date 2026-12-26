@@ -53,6 +53,8 @@ namespace MCHostSwitcher
         private SidebarNav sidebar;
         private Panel contentHost;
         private WizardView wizardView;
+        private bool operationBusy;
+        private XaeroConvertView shareView;
         private HostReplaceView hostView;
         private XaeroConvertView xaeroView;
 
@@ -106,7 +108,7 @@ namespace MCHostSwitcher
         {
             SuspendLayout();
 
-            Text = "MC 联机换房主工具箱 v1.0";
+            Text = "MC 联机换房主工具箱 v1.0.1";
             try
             {
                 loadedAppIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
@@ -125,8 +127,8 @@ namespace MCHostSwitcher
             DoubleBuffered = true;
 
             Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
-            int minW = Math.Min(ThemeManager.S(1000), wa.Width);
-            int minH = Math.Min(ThemeManager.S(700), wa.Height);
+            int minW = Math.Min(ThemeManager.S(880), wa.Width - 16);
+            int minH = Math.Min(ThemeManager.S(620), wa.Height - 16);
             MinimumSize = new Size(minW, minH);
             int initW = Math.Min(ThemeManager.S(1180), (int)(wa.Width * 0.92));
             int initH = Math.Min(ThemeManager.S(820), (int)(wa.Height * 0.92));
@@ -187,7 +189,7 @@ namespace MCHostSwitcher
             titleFlow.Controls.Add(appTitleLabel);
 
             versionPill = new StatusPill();
-            versionPill.Text = "v1.0";
+            versionPill.Text = "v1.0.1";
             versionPill.Variant = PillVariant.Neutral;
             versionPill.FitToText(42, 8, 22);
             versionPill.Margin = ThemeManager.SPad(0, 0, 8, 0);
@@ -350,9 +352,10 @@ namespace MCHostSwitcher
             sidebar = new SidebarNav();
             sidebar.Dock = DockStyle.Left;
             sidebar.Items.Add(new SidebarNavItem("⌂", "首页向导", "选场景一步步走"));
-            sidebar.Items.Add(new SidebarNavItem("⇄", "替换房主", "level.dat 切换"));
-            sidebar.Items.Add(new SidebarNavItem("⊞", "地图转换", "Xaero 联机/分享"));
-            sidebar.FitWidthToItems(196);
+            sidebar.Items.Add(new SidebarNavItem("⇄", "房主交接", "角色与进度"));
+            sidebar.Items.Add(new SidebarNavItem("⊞", "地图迁移", "搬自己的地图"));
+            sidebar.Items.Add(new SidebarNavItem("↗", "分享地图", "导出给队友"));
+            sidebar.FitWidthToItems(166);
             sidebar.SelectedIndexChanged += delegate { SwitchPage(sidebar.SelectedIndex); };
             bodyPanel.Controls.Add(sidebar);
 
@@ -364,6 +367,7 @@ namespace MCHostSwitcher
             wizardView = new WizardView();
             wizardView.Dock = DockStyle.Fill;
             wizardView.NavigateRequested += OnWizardNavigateRequested;
+            wizardView.BackupRequested += delegate { ShowBackupManagerDialog(); };
             contentHost.Controls.Add(wizardView);
 
             hostView = new HostReplaceView(
@@ -382,6 +386,33 @@ namespace MCHostSwitcher
             xaeroView.Dock = DockStyle.Fill;
             xaeroView.Visible = false;
             contentHost.Controls.Add(xaeroView);
+            shareView = new XaeroConvertView(xaeroService, ShowToast, null, SetHeaderBusy);
+            shareView.Dock = DockStyle.Fill;
+            shareView.Visible = false;
+            contentHost.Controls.Add(shareView);
+            shareView.ApplyPreset(ConversionDirection.HostToGuest, ConversionOutputMode.CopyPreserveSource,true);
+            hostView.SetBusy = SetHeaderBusy;
+            hostView.OperationCompleted = delegate(bool replaced)
+            {
+                wizardView.MarkHostCompleted(replaced ? "已完成" : "已同步");
+                RefreshWorkspaceAfterMutation(hostView);
+            };
+            xaeroView.OperationCompleted = delegate(ConversionDirection dir, bool skipped)
+            {
+                wizardView.MarkMapCompleted(skipped ? "部分跳过" : "已完成");
+                RefreshWorkspaceAfterMutation(xaeroView);
+            };
+            shareView.OperationCompleted = delegate(ConversionDirection dir, bool skipped)
+            {
+                RefreshWorkspaceAfterMutation(shareView);
+            };
+            hostView.ContinueMap = delegate(string path, bool receive)
+            {
+                xaeroView.ApplyPreset(receive ? ConversionDirection.GuestToHost : ConversionDirection.HostToGuest,
+                    ConversionOutputMode.CopyPreserveSource,false);
+                xaeroView.MatchWorld(path, receive);
+                SelectPage(2);
+            };
 
             // Toast banner overlay
             toastBanner = new ToastBanner();
@@ -403,7 +434,10 @@ namespace MCHostSwitcher
                 PollJavaRunningAsync();
                 javaCheckTimer.Start();
             };
-            FormClosing += delegate { javaCheckTimer.Stop(); };
+            FormClosing += delegate(object sender, FormClosingEventArgs e) {
+                if(operationBusy) { e.Cancel=true; ShowToast("请等当前操作结束，或先取消转换",PillVariant.Warning); return; }
+                javaCheckTimer.Stop();
+            };
         }
 
         private static MaterialButton MakeTopActionButton(string text, MaterialButtonStyle style, int minLogicalWidth)
@@ -433,15 +467,19 @@ namespace MCHostSwitcher
             wizardView.Visible = (index == 0);
             hostView.Visible = (index == 1);
             xaeroView.Visible = (index == 2);
+            shareView.Visible = (index == 3);
+            if(index!=1) hostView.ReceivingHost=null;
         }
 
         private void OnWizardNavigateRequested(object sender, WizardNavigateEventArgs e)
         {
             if (e.GoToHost)
             {
+                hostView.ReceivingHost=wizardView.ActiveScenario==WizardScenario.NewHostTakeover;
                 SelectPage(1);
                 return;
             }
+            if(e.CustomExport) { SelectPage(3); return; }
             xaeroView.ApplyPreset(e.Direction, e.OutputMode, e.CustomExport);
             SelectPage(2);
         }
@@ -496,12 +534,16 @@ namespace MCHostSwitcher
             wizardView.ApplyTheme(palette);
             hostView.ApplyTheme(palette);
             xaeroView.ApplyTheme(palette);
+            shareView.ApplyTheme(palette);
             toastBanner.ApplyTheme(palette);
             dragOverlay.Invalidate();
         }
 
         private void SetHeaderBusy(bool busy)
         {
+            operationBusy=busy;
+            AllowDrop=!busy;
+            sidebar.Enabled=!busy;
             refreshBtn.Enabled = !busy;
             browseBtn.Enabled = !busy;
             scanBtn.Enabled = !busy;
@@ -542,9 +584,20 @@ namespace MCHostSwitcher
             wizardView.UpdateEnvironment(workspace, lastSaveCount, lastXaeroCount, currentJavaRunning);
             hostView.LoadWorkspace(workspace, worldPaths, true);
             xaeroView.LoadWorkspace(workspace, worldPaths, xaeroSaves, templates);
+            shareView.LoadWorkspace(workspace, worldPaths, xaeroSaves, templates);
         }
 
         private void ReloadWorkspaceAsync()
+        {
+            ReloadWorkspaceAsync(null);
+        }
+
+        private void RefreshWorkspaceAfterMutation(Control mutatedView)
+        {
+            ReloadWorkspaceAsync(mutatedView);
+        }
+
+        private void ReloadWorkspaceAsync(Control skipView)
         {
             UpdateHeaderWorkspaceDisplay();
             int gen = Interlocked.Increment(ref reloadGeneration);
@@ -571,8 +624,9 @@ namespace MCHostSwitcher
                         lastSaveCount = worldPaths.Count;
                         lastXaeroCount = xaeroSaves.Length;
                         wizardView.UpdateEnvironment(ctxCopy, lastSaveCount, lastXaeroCount, currentJavaRunning);
-                        hostView.LoadWorkspace(ctxCopy, worldPaths, false);
-                        xaeroView.LoadWorkspace(ctxCopy, worldPaths, xaeroSaves, templates);
+                        if (skipView != hostView) hostView.LoadWorkspace(ctxCopy, worldPaths, false);
+                        if (skipView != xaeroView) xaeroView.LoadWorkspace(ctxCopy, worldPaths, xaeroSaves, templates);
+                        if (skipView != shareView) shareView.LoadWorkspace(ctxCopy, worldPaths, xaeroSaves, templates);
                     }));
                 }
                 catch (ObjectDisposedException)
@@ -635,6 +689,7 @@ namespace MCHostSwitcher
                 if (dlg.ShowDialog(this) == DialogResult.OK)
                 {
                     workspace = WorkspaceLocator.Resolve(dlg.SelectedPath);
+                    wizardView.ResetStepStatuses();
                     ReloadWorkspaceAsync();
                     ShowToast("已切换到：" + Path.GetFileName(workspace.DisplayRoot), PillVariant.Success);
                 }
@@ -750,6 +805,7 @@ namespace MCHostSwitcher
                 if (picker.ShowDialog(this) == DialogResult.OK && list.SelectedItem != null)
                 {
                     workspace = WorkspaceLocator.Resolve(list.SelectedItem.ToString());
+                    wizardView.ResetStepStatuses();
                     ReloadWorkspaceAsync();
                     ShowToast("已切换到：" + Path.GetFileName(workspace.DisplayRoot), PillVariant.Success);
                 }
@@ -808,6 +864,7 @@ namespace MCHostSwitcher
             if (paths != null && paths.Length > 0 && Directory.Exists(paths[0]))
             {
                 workspace = WorkspaceLocator.Resolve(paths[0]);
+                wizardView.ResetStepStatuses();
                 ReloadWorkspaceAsync();
                 ShowToast("已拖入目录：" + Path.GetFileName(workspace.DisplayRoot), PillVariant.Success);
             }
