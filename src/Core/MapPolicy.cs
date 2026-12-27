@@ -51,6 +51,31 @@ namespace MCHostSwitcher.Core
             return good>0;
         }
 
+        // A folder left behind by a launcher is not evidence of a populated world.
+        static bool HasWorldRegion(string world, CancellationToken token)
+        {
+            string region = Path.Combine(world, "region");
+            if (!Directory.Exists(region) || !BackupPaths.Safe(region)) return false;
+            foreach (string file in Directory.EnumerateFiles(region, "r.*.*.mca"))
+            {
+                token.ThrowIfCancellationRequested();
+                int x, z;
+                if (!DimensionRegionLocator.TryParseRegionFileName(Path.GetFileName(file), out x, out z) ||
+                    new FileInfo(file).Length <= 8192 || !BackupPaths.Safe(file)) continue;
+                using (var reader = new BinaryReader(File.OpenRead(file)))
+                {
+                    for (int i = 0; i < 1024; i++)
+                    {
+                        int sector = (reader.ReadByte() << 16) | (reader.ReadByte() << 8) | reader.ReadByte();
+                        int count = reader.ReadByte();
+                        if (sector >= 2 && count > 0 && (long)(sector + count) * 4096 <= reader.BaseStream.Length)
+                            return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         public static void Validate(ConversionOptions o,ValidationResult v,string src,string mm)
         {
             if(!BackupPaths.Name(v.TargetSaveName)) throw new IOException("目标名称无效。");
@@ -70,15 +95,27 @@ namespace MCHostSwitcher.Core
             {
                 string save=Path.Combine(Path.GetDirectoryName(root),"saves",v.TargetSaveName);
                 string actual;
-                bool found=File.Exists(Path.Combine(save,"level.dat")) && Directory.Exists(Path.Combine(save,"region"));
-                if(!found || (XaeroTemplateScanner.TryReadWorldIdFromSave(save,out actual) && actual!=v.DetectedWorldId))
+                bool found = File.Exists(Path.Combine(save, "level.dat")) && BackupPaths.Safe(save) &&
+                    XaeroTemplateScanner.TryReadWorldIdFromSave(save, out actual) && actual == v.DetectedWorldId &&
+                    HasWorldRegion(save, o.ScanToken);
+                if (!found)
                 {
-                    string msg="未核验目标世界或 ID 不匹配，请保留原图并核对："+save;
+                    string msg="无法确认目标世界（请核对世界 ID、level.dat 和主世界区域）。仅允许保留原图复制："+save;
                     if(o.OutputMode==ConversionOutputMode.InPlaceMove) v.Errors.Add(msg);
                     else v.Warnings.Add(msg);
                 }
-                foreach(string dim in Directory.GetDirectories(src))
-                    foreach(string mw in Directory.GetDirectories(dim,"mw$*")) Regions(mw).Count();
+                bool hasRegions = false;
+                foreach (string dim in Directory.GetDirectories(src))
+                    foreach (string mw in Directory.GetDirectories(dim, "mw$*"))
+                        foreach (string file in Regions(mw))
+                            if (new FileInfo(file).Length > 0) hasRegions = true;
+                if (!hasRegions)
+                {
+                    const string msg = "联机地图没有非空区域文件，请核对源地图。";
+                    if (o.OutputMode == ConversionOutputMode.InPlaceMove || v.MinimapWaypointDimensions.Count == 0)
+                        v.Errors.Add(msg);
+                    else v.Warnings.Add(msg + "仅复制现有缓存和航点。");
+                }
             }
             if(o.Direction==ConversionDirection.HostToGuest)
             {

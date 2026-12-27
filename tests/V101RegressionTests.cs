@@ -39,6 +39,10 @@ internal static class V101RegressionTests
         Run("16 GuestToHost Copy/InPlace cave ZIP policy + round-trip + GuestToGuest", Test16CaveZipPolicy);
         Run("17 delete backup size, pending refusal, legacy external .bak notice", Test17DeleteAndLegacyExternalNotice);
         Run("18 GuestToGuest same-dir same-ID vs different-ID + InspectRecord states", Test18SameDirAndInspectStates);
+        Run("19 Guest-to-host cannot move without matching ID and populated region", Test19WorldIdentity);
+        Run("20 Offline empty scan: partial result, undo, all empty and replacement", Test20EmptyScan);
+        Run("21 Wizard badges cannot follow role or unrelated direction", Test21Wizard);
+        Run("22 Compact host panel fits two rows and a three-digit level", Test22CompactHost);
 
         Console.WriteLine();
         Console.WriteLine("V101 Regression Tests -> Passed: " + passed + ", Failed: " + failed);
@@ -858,7 +862,7 @@ internal static class V101RegressionTests
                 string xaero = Path.Combine(pack, "xaero");
                 SetupSimpleXaeroGuest(xaero, "Multiplayer_old.host", "123", true);
                 string stubSave = Path.Combine(pack, "saves", "SoloWorld");
-                Directory.CreateDirectory(Path.Combine(stubSave, "region"));
+                AddIdentity(stubSave);
                 File.WriteAllBytes(Path.Combine(stubSave, "level.dat"), BuildLevelFile(UuidA, 10, 1, 3465));
 
                 ConversionResult r = new XaeroConversionService().Execute(new ConversionOptions
@@ -1001,6 +1005,129 @@ internal static class V101RegressionTests
             });
             AssertTrue(diffId.HasErrors && diffId.Errors.Any(e => e.Contains("世界 ID 不同")),
                 "same dir + diff ID blocks overwrite: " + string.Join(" | ", diffId.Errors.ToArray()));
+        });
+    }
+
+    private static void AddIdentity(string save)
+    {
+        WriteFile(Path.Combine(save, "xaeromap.txt"), "id:123");
+        string dir = Path.Combine(save, "region");
+        Directory.CreateDirectory(dir);
+        byte[] data = new byte[12288];
+        data[2] = 2; data[3] = 1; // first location-table entry points to sector 2
+        File.WriteAllBytes(Path.Combine(dir, "r.0.0.mca"), data);
+    }
+
+    private static void Test19WorldIdentity()
+    {
+        WithTemp(delegate(string root)
+        {
+            string x = Path.Combine(root, "xaero");
+            string world = SetupSimpleWorld(root, "Local", 48, 48, 120, 1, 2);
+            string source = "Multiplayer_old.host";
+            SetupSimpleXaeroGuest(x, source, "123", false);
+            AddIdentity(world);
+            var o = new ConversionOptions { XaeroRoot=x, SaveName=source, TargetWorldName="Local",
+                Direction=ConversionDirection.GuestToHost, OutputMode=ConversionOutputMode.InPlaceMove };
+            var svc = new XaeroConversionService();
+            string id = Path.Combine(world, "xaeromap.txt");
+            File.Delete(id);
+            foreach (string value in new string[] {null, "id:broken", "id:456"})
+            {
+                if (value != null) File.WriteAllText(id, value);
+                AssertTrue(!svc.Execute(o,null).Success && Directory.Exists(Path.Combine(x,"world-map",source)), "fail closed");
+                o.OutputMode=ConversionOutputMode.CopyPreserveSource;
+                var v=svc.Validate(o);
+                AssertTrue(!v.HasErrors && v.Warnings.Count>0, "copy still available with warning");
+                o.OutputMode=ConversionOutputMode.InPlaceMove;
+            }
+            File.WriteAllText(id,"id:123");
+            AssertTrue(!svc.Validate(o).HasErrors,"matched");
+            File.WriteAllBytes(Path.Combine(world,"region","r.0.0.mca"),new byte[12288]);
+            AssertTrue(svc.Validate(o).HasErrors,"unallocated region");
+            AddIdentity(world);
+            File.Delete(Path.Combine(x,"world-map",source,"DIM-1","mw$123","0_0.zip"));
+            AssertTrue(svc.Validate(o).HasErrors,"empty source");
+        });
+    }
+
+    private static void Test20EmptyScan()
+    {
+        WithTemp(delegate(string root)
+        {
+            foreach (var mode in new[]{ ConversionOutputMode.CopyPreserveSource, ConversionOutputMode.InPlaceMove })
+            {
+                string pack=Path.Combine(root,mode.ToString()), x=Path.Combine(pack,"xaero");
+                SetupSimpleXaeroHost(pack,"Local","777");
+                string source=Path.Combine(x,"world-map","Local");
+                string cfg=Path.Combine(source,"DIM1","dimension_config.txt");
+                WriteFile(cfg,"caveModeType:1");
+                string region=Path.Combine(pack,"saves","Local","DIM1","region");
+                Directory.CreateDirectory(region);
+                File.WriteAllBytes(Path.Combine(region,"r.0.0.mca"),new byte[12288]);
+                var o=BaseH2G(x,"Local");
+                o.OutputMode=mode;
+                o.EnableOfflineMcaGeneration=true;
+                o.AllowIncompleteDimensions=true;
+                var svc=new XaeroConversionService();
+                var v=svc.Validate(o);
+                AssertTrue(v.IncompleteDimensions.Count==0 && v.OfflineGeneratableDimensions.Count==1,"runtime-only skip");
+                var r=svc.Execute(o,null);
+                AssertTrue(r.Success && r.Partial && r.SkippedDimensions.SequenceEqual(new[]{"DIM1"}),string.Join(" | ",r.Log.ToArray()));
+                AssertTrue(!Directory.Exists(Path.Combine(x,"world-map",v.TargetSaveName,"DIM1")),"zero output excluded");
+                var restore=new BackupRestoreService();
+                var rec=restore.ListRecentBackups(WorkspaceLocator.Resolve(pack))[0];
+                AssertTrue(restore.RestoreBackup(rec).Success && File.ReadAllText(cfg)=="caveModeType:1","undo skip");
+                File.Delete(Path.Combine(source,"null","cm$converted","0_0.zip"));
+                string old=Path.Combine(x,"world-map",v.TargetSaveName,"old.txt");
+                WriteFile(old,"keep");
+                o.ReplaceExistingTarget=true;
+                AssertTrue(!svc.Execute(o,null).Success && File.ReadAllText(old)=="keep" && File.Exists(cfg),"no valid output");
+            }
+        });
+    }
+
+    private static void Test21Wizard()
+    {
+        using (var view = new WizardView())
+        {
+            var flags=System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            var map=typeof(WizardView).GetField("mapStepBadge",flags);
+            var host=typeof(WizardView).GetField("hostStepBadge",flags);
+            view.SelectScenario(WizardScenario.OldHostHandover);
+            view.MarkHostCompleted("ok");
+            view.MarkMapCompleted(ConversionDirection.HostToGuest,"done");
+            AssertEqual("done",(string)map.GetValue(view),"matched badge");
+            view.ResetMapStatus();
+            AssertTrue(map.GetValue(view)==null && (string)host.GetValue(view)=="ok","changing map preserves completed host action");
+            view.MarkMapCompleted(ConversionDirection.HostToGuest,"done");
+            view.SelectScenario(WizardScenario.NewHostTakeover);
+            AssertTrue(map.GetValue(view)==null && host.GetValue(view)==null,"reset both badges");
+            view.MarkMapCompleted(ConversionDirection.GuestToGuest,"unrelated");
+            AssertTrue(map.GetValue(view)==null,"ignore unrelated operation");
+        }
+    }
+
+    private static void Test22CompactHost()
+    {
+        WithTemp(delegate(string root)
+        {
+            string world=SetupSimpleWorld(root,"Local",50,120,80,0,20);
+            using (var form=new Form())
+            using (var view=new HostReplaceView(new HostReplaceService(),null,null))
+            {
+                form.ClientSize = ThemeManager.SSize(690,454);
+                form.StartPosition=FormStartPosition.Manual;
+                form.Location=new System.Drawing.Point(-12000,-12000);
+                form.ShowInTaskbar=false;
+                view.Dock=DockStyle.Fill;
+                form.Controls.Add(view);
+                form.Show();
+                view.LoadWorkspace(WorkspaceLocator.Resolve(root),new List<string>{world},true);
+                var list=view.PlayerListView;
+                AssertTrue(list.Items[1].Bounds.Bottom<=list.ClientSize.Height,"second row clipped");
+                AssertTrue(list.Columns[2].Width>=TextRenderer.MeasureText("Lv.120",list.Font).Width+ThemeManager.S(12),"level clipped");
+            }
         });
     }
 

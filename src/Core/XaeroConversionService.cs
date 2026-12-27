@@ -137,6 +137,8 @@ namespace MCHostSwitcher.Core
         public string BackupPath { get; set; }
         public List<string> Log { get; private set; }
         public List<string> OfflineGeneratedDimensions { get; private set; }
+        public List<string> SkippedDimensions { get; private set; }
+        public bool Partial { get { return SkippedDimensions.Count > 0 || OfflineCorruptedChunkCount > 0; } }
         public int OfflineGeneratedZipCount { get; set; }
         public int OfflineCorruptedChunkCount { get; set; }
         public int FilteredDeathWaypointCount { get; set; }
@@ -145,6 +147,7 @@ namespace MCHostSwitcher.Core
         {
             Log = new List<string>();
             OfflineGeneratedDimensions = new List<string>();
+            SkippedDimensions = new List<string>();
         }
     }
 
@@ -1182,6 +1185,7 @@ namespace MCHostSwitcher.Core
                 return result;
             }
 
+            result.SkippedDimensions.AddRange(validation.IncompleteDimensions);
             string label;
             if (options.Direction == ConversionDirection.HostToGuest)
             {
@@ -1291,7 +1295,7 @@ namespace MCHostSwitcher.Core
                     backup.Complete();
                 }
                 result.Success=true;
-                result.Log.Add("转换完成。");
+                result.Log.Add(result.Partial ? "部分完成，请核对跳过项。" : "转换完成。");
                 TryDeleteDirectory(copyStagingRoot);
                 return result;
             }
@@ -1325,10 +1329,8 @@ namespace MCHostSwitcher.Core
             ConversionResult result,
             Action<string> progress,
             Action<ConversionProgress> detailedProgress,
-            CancellationToken cancellationToken,
-            out Dictionary<string, int> offlineGeneratedZipCounts)
+            CancellationToken cancellationToken)
         {
-            offlineGeneratedZipCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             if (validation.OfflineGeneratableDimensions.Count == 0)
             {
                 return;
@@ -1416,7 +1418,12 @@ namespace MCHostSwitcher.Core
                     }
                 });
 
-                offlineGeneratedZipCounts[plan.DimensionName] = dimZipCount;
+                if (dimZipCount == 0)
+                {
+                    result.SkippedDimensions.Add(plan.DimensionName);
+                    Report(progress, result.Log, plan.DimensionName + " 未生成有效区域，跳过该维度的大地图。");
+                    continue;
+                }
                 Report(progress, result.Log, "维度 " + plan.DimensionName +
                     " 离线生成并校验通过 " + dimZipCount + " 个 x_z.zip。");
             }
@@ -1470,12 +1477,14 @@ namespace MCHostSwitcher.Core
             string stagingMinimap = Path.Combine(stagingRoot, "m");
 
             // Phase 1: Offline .mca generation into staging
-            Dictionary<string, int> offlineGeneratedZipCounts;
             GenerateOfflineDimensionsToStaging(
-                options, validation, stagingOfflineRoot, result, progress, detailedProgress, cancellationToken,
-                out offlineGeneratedZipCounts);
+                options, validation, stagingOfflineRoot, result, progress, detailedProgress, cancellationToken);
 
             cancellationToken.ThrowIfCancellationRequested();
+            // Decide before backing up individual configs: a skipped dimension moves as a whole.
+            incompleteDimensions.UnionWith(result.SkippedDimensions);
+            if (validation.ConvertedDimensions.Count == 0 && result.OfflineGeneratedZipCount == 0)
+                throw new InvalidOperationException("没有可用的原生地图，也未生成有效区域。未替换目标。");
 
             // Phase 2: Copy & transform into staging (ZERO writes to source directories!)
             string[] dimensions = Directory.GetDirectories(sourceWorld);
@@ -1509,7 +1518,7 @@ namespace MCHostSwitcher.Core
 
                 if (incompleteDimensions.Contains(dimensionName))
                 {
-                    result.Log.Add("已跳过缺少 cm$converted 的大地图维度：" + dimensionName + "（源目录未动，minimap 航点将完整复制）");
+                    result.Log.Add("已跳过大地图维度：" + dimensionName + "（源目录未动）");
                     continue;
                 }
 
@@ -1518,15 +1527,6 @@ namespace MCHostSwitcher.Core
                 OfflineDimensionPlan offlinePlan;
                 if (offlinePlans.TryGetValue(dimensionName, out offlinePlan))
                 {
-                    int zipCount = offlineGeneratedZipCounts.ContainsKey(dimensionName)
-                        ? offlineGeneratedZipCounts[dimensionName]
-                        : 0;
-                    if (zipCount <= 0)
-                    {
-                        result.Log.Add("离线扫描未从 " + dimensionName + " 得到有效区块，已跳过大地图维度（航点保留）。");
-                        continue;
-                    }
-
                     Directory.CreateDirectory(dstDim);
                     Directory.Move(Path.Combine(stagingOfflineRoot, dimensionName), dstMw);
                     CopyDirectoryIfPresent(Path.Combine(dimension, "cache"), Path.Combine(dstMw, "cache"), dimensionName, cancellationToken, copyTick);
@@ -2113,12 +2113,14 @@ namespace MCHostSwitcher.Core
 
             // Phase 1: Offline .mca staging BEFORE mutating any user world-map/minimap files
             string stagingRoot = Path.Combine(backupPath, "_offline_staging");
-            Dictionary<string, int> offlineGeneratedZipCounts;
             GenerateOfflineDimensionsToStaging(
-                options, validation, stagingRoot, result, progress, detailedProgress, cancellationToken,
-                out offlineGeneratedZipCounts);
+                options, validation, stagingRoot, result, progress, detailedProgress, cancellationToken);
 
             cancellationToken.ThrowIfCancellationRequested();
+            // Decide before backing up individual configs: a skipped dimension moves as a whole.
+            incompleteDimensions.UnionWith(result.SkippedDimensions);
+            if (validation.ConvertedDimensions.Count == 0 && result.OfflineGeneratedZipCount == 0)
+                throw new InvalidOperationException("没有可用的原生地图，也未生成有效区域。未替换目标。");
 
             // Phase 2: Backup & atomic FileTransaction commit
             Report(progress, result.Log, "正在备份配置与航点文件...");
@@ -2155,7 +2157,7 @@ namespace MCHostSwitcher.Core
                 if (incompleteDimensions.Contains(dimensionName))
                 {
                     MoveDirectoryToBackup(options.XaeroRoot, backupPath, transaction, dimension);
-                    result.Log.Add("已备份并跳过缺少 cm$converted 的大地图维度：" + dimensionName + "（minimap 航点已保留）");
+                    result.Log.Add("已备份并跳过大地图维度：" + dimensionName + "（航点按所选设置处理）");
                     continue;
                 }
 
@@ -2163,17 +2165,6 @@ namespace MCHostSwitcher.Core
                 if (offlinePlans.TryGetValue(dimensionName, out offlinePlan))
                 {
                     string stagingDimDir = Path.Combine(stagingRoot, dimensionName);
-                    int zipCount = offlineGeneratedZipCounts.ContainsKey(dimensionName)
-                        ? offlineGeneratedZipCounts[dimensionName]
-                        : 0;
-                    if (zipCount <= 0)
-                    {
-                        TryDeleteDirectory(stagingDimDir);
-                        MoveDirectoryToBackup(options.XaeroRoot, backupPath, transaction, dimension);
-                        result.Log.Add("离线扫描未从 " + dimensionName + " 得到有效区块，已跳过大地图维度（航点保留）。");
-                        continue;
-                    }
-
                     string offlineWorldFolder = Path.Combine(dimension, "mw$" + effectiveWorldId);
                     if (Directory.Exists(Path.Combine(dimension,"cm$converted")))
                         MoveDirectoryToBackup(options.XaeroRoot,backupPath,transaction,Path.Combine(dimension,"cm$converted"));

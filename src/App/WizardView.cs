@@ -413,6 +413,11 @@ namespace MCHostSwitcher.UI
 
         public void SelectScenario(WizardScenario scenario)
         {
+            if (activeScenario != scenario)
+            {
+                hostStepBadge = null;
+                mapStepBadge = null;
+            }
             activeScenario = scenario;
             for (int i = 0; i < scenarioCards.Length; i++)
             {
@@ -470,15 +475,27 @@ namespace MCHostSwitcher.UI
             ApplyTheme(ThemeManager.Current);
         }
 
-        public void MarkMapCompleted(string badge)
+        public void MarkMapCompleted(ConversionDirection direction, string badge)
         {
-            mapStepBadge = badge;
+            bool matches = (activeScenario == WizardScenario.OldHostHandover && direction == ConversionDirection.HostToGuest)
+                || (activeScenario == WizardScenario.NewHostTakeover && direction == ConversionDirection.GuestToHost)
+                || (activeScenario == WizardScenario.OldGuestMigrate && direction == ConversionDirection.GuestToGuest);
+            mapStepBadge = matches ? badge : null;
+            RebuildSteps();
+            ApplyTheme(ThemeManager.Current);
+        }
+
+        public void ResetMapStatus()
+        {
+            if (mapStepBadge == null) return;
+            mapStepBadge = null;
             RebuildSteps();
             ApplyTheme(ThemeManager.Current);
         }
 
         public void ResetStepStatuses()
         {
+            if (hostStepBadge == null && mapStepBadge == null) return;
             hostStepBadge = null;
             mapStepBadge = null;
             RebuildSteps();

@@ -299,7 +299,9 @@ internal static class FixtureIntegrationTests
                 opts.Direction = ConversionDirection.GuestToHost;
                 opts.TargetWorldName = "RestoredTestWorld";
                 string stub = Path.Combine(tempRoot,"saves",opts.TargetWorldName);
-                Directory.CreateDirectory(Path.Combine(stub,"region"));
+                AssertTrue(CopyNonEmptyMcas(Path.Combine(fixtureRoot, "saves", primarySave, "region"),
+                    Path.Combine(stub, "region"), 1) > 0, "test world needs an actual overworld region");
+                File.WriteAllText(Path.Combine(stub,"xaeromap.txt"),"id:" + mpWid);
                 File.Copy(Path.Combine(tempRoot,"saves",primarySave,"level.dat"),Path.Combine(stub,"level.dat"));
 
                 ValidationResult v = svc.Validate(opts);

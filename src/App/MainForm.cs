@@ -392,6 +392,8 @@ namespace MCHostSwitcher
             contentHost.Controls.Add(shareView);
             shareView.ApplyPreset(ConversionDirection.HostToGuest, ConversionOutputMode.CopyPreserveSource,true);
             hostView.SetBusy = SetHeaderBusy;
+            hostView.WorldChanged = wizardView.ResetStepStatuses;
+            xaeroView.MapChanged = wizardView.ResetMapStatus;
             hostView.OperationCompleted = delegate(bool replaced)
             {
                 wizardView.MarkHostCompleted(replaced ? "已完成" : "已同步");
@@ -399,7 +401,7 @@ namespace MCHostSwitcher
             };
             xaeroView.OperationCompleted = delegate(ConversionDirection dir, bool skipped)
             {
-                wizardView.MarkMapCompleted(skipped ? "部分跳过" : "已完成");
+                wizardView.MarkMapCompleted(dir, skipped ? "部分跳过" : "已完成");
                 RefreshWorkspaceAfterMutation(xaeroView);
             };
             shareView.OperationCompleted = delegate(ConversionDirection dir, bool skipped)

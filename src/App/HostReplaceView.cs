@@ -58,6 +58,7 @@ namespace MCHostSwitcher.UI
         private readonly RichTextBox logBox;
 
         internal Action<string, bool> ContinueMap { get; set; }
+        internal Action WorldChanged { get; set; }
         internal Action<bool> OperationCompleted { get; set; }
         internal bool? ReceivingHost { get; set; }
         internal WideDropDownComboBox WorldCombo { get { return worldCombo; } }
@@ -126,7 +127,9 @@ namespace MCHostSwitcher.UI
             worldCombo.Margin = ThemeManager.SPad(0, 2, 14, 2);
             worldCombo.SelectedIndexChanged += delegate
             {
-                if (!suppressWorldSelection) InspectSelectedWorldAsync(true);
+                if (suppressWorldSelection) return;
+                if (WorldChanged != null) WorldChanged();
+                InspectSelectedWorldAsync(true);
             };
             topGrid.Controls.Add(worldCombo, 1, 0);
 
@@ -232,7 +235,9 @@ namespace MCHostSwitcher.UI
             playerList.ClientSizeChanged += delegate
             {
                 int width = Math.Max(200, playerList.ClientSize.Width - 4);
-                int[] weights = { 18, 13, 10, 11, 18, 16, 14 };
+                int[] weights = width < ThemeManager.S(760)
+                    ? new int[] { 16, 15, 14, 13, 15, 13, 14 }
+                    : new int[] { 18, 13, 11, 11, 17, 16, 14 };
                 int used = 0;
                 for (int i = 0; i < weights.Length; i++)
                 {
@@ -432,6 +437,16 @@ namespace MCHostSwitcher.UI
 
             logCard.Controls.Add(logLayout);
             rootLayout.Controls.Add(logCard, 0, 3);
+            // Reclaim vertical space for both players before shrinking the log body.
+            rootLayout.SizeChanged += delegate
+            {
+                int compact = ThemeManager.S(60);
+                int available = rootLayout.ClientSize.Height - ThemeManager.S(378);
+                int height = Math.Min(ThemeManager.S(108), Math.Max(compact, available));
+                if (rootLayout.RowStyles[3].Height == height) return;
+                rootLayout.RowStyles[3].Height = height;
+                logCard.Padding = ThemeManager.SPad(12, height <= compact ? 3 : 8, 12, height <= compact ? 3 : 8);
+            };
 
             ApplyTheme(ThemeManager.Current);
         }
@@ -677,6 +692,7 @@ namespace MCHostSwitcher.UI
                 string.IsNullOrEmpty(sel.Dimension) ? "-" : sel.Dimension,
                 sel.FormatPos(),
                 sel.FilePath);
+            if (sel.HasXpLevel) meta = "等级 " + sel.XpLevel + "   |   " + meta;
             if (!sel.ParseOk) meta = sel.Problem + " " + sel.FilePath;
             else if (sel.IsCurrentHost) meta = "你已是当前房主，无需替换。 " + meta;
             else if (FindSameNameOtherAccounts(currentSnapshot, sel).Count > 0) meta = "存在同名玩家，请核对 UUID。 " + meta;

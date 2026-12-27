@@ -111,6 +111,7 @@ namespace MCHostSwitcher.UI
         private readonly RichTextBox previewBox;
         private readonly SmoothProgressBar progressBar;
 
+        internal Action MapChanged { get; set; }
         internal Action<ConversionDirection, bool> OperationCompleted { get; set; }
         internal WideDropDownComboBox SaveCombo { get { return saveCombo; } }
         internal WideDropDownComboBox TemplateCombo { get { return templateCombo; } }
@@ -1314,6 +1315,7 @@ namespace MCHostSwitcher.UI
         private void InvalidatePlan()
         {
             if (suppressInvalidation) return;
+            if (MapChanged != null) MapChanged();
             startBtn.Enabled = false;
             preview=null;
             summaryFlow.Visible = false;
@@ -1627,6 +1629,7 @@ namespace MCHostSwitcher.UI
             if (v.OfflineGeneratableDimensions.Count > 0)
             {
                 msg.AppendLine("会从 .mca 离线生成以下维度（共 " + v.TotalOfflineMcaFiles + " 个区域）：");
+                msg.AppendLine(copyOutputRadio.Checked ? "无法生成有效区域的维度将跳过，源图保留。" : "无法生成有效区域的维度将移入备份，跳过该大地图。");
                 foreach (OfflineDimensionPlan pl in v.OfflineGeneratableDimensions)
                     msg.AppendLine("• " + pl.DimensionName + "（" + pl.RegionFiles.Count + " 个 .mca）");
                 msg.AppendLine();
@@ -1751,7 +1754,7 @@ namespace MCHostSwitcher.UI
             }
 
             AppendLog(string.Empty, p.TextPrimary, false);
-            AppendLog("✓ 转换完成", p.Success, true);
+            AppendLog(result.Partial ? "部分完成，请核对跳过项" : "✓ 转换完成", result.Partial ? p.Warning : p.Success, true);
             if (result.OfflineGeneratedDimensions.Count > 0)
             {
                 AppendLog("离线生成维度：" + string.Join(", ", result.OfflineGeneratedDimensions.ToArray()) +
@@ -1769,11 +1772,15 @@ namespace MCHostSwitcher.UI
             if(!sharing) AppendLog("备份与日志：" + result.BackupPath, p.TextSecondary, false);
 
             if(sharing) AppendLog("请自行压缩导出内容并发送给队友。",p.TextPrimary,true);
-            bool skipped=preview!=null && preview.IncompleteDimensions.Count>0;
+            bool skipped = result.Partial;
             statusLabel.Text = skipped ? "有跳过项" : result.IsCustomExport ? "✓ 已导出" : "✓ 已完成";
             statusLabel.ForeColor = skipped?p.Warning:p.Success;
-            if(skipped) AppendLog("跳过大地图："+string.Join("、",preview.IncompleteDimensions),p.Warning,true);
-            ShowToast(skipped?"部分维度未迁移，请查看记录":result.IsCustomExport ? "分享包导出完成！" : "地图转换完成，备份已保存", PillVariant.Success);
+            if (result.SkippedDimensions.Count > 0)
+                AppendLog("跳过大地图：" + string.Join("、", result.SkippedDimensions), p.Warning, true);
+            if (result.OfflineCorruptedChunkCount > 0)
+                AppendLog("已跳过损坏区块：" + result.OfflineCorruptedChunkCount, p.Warning, true);
+            ShowToast(skipped ? "部分完成，请查看跳过项" : result.IsCustomExport ? "分享包导出完成！" : "地图转换完成，备份已保存",
+                skipped ? PillVariant.Warning : PillVariant.Success);
 
             if (OperationCompleted != null) OperationCompleted(CurrentDirection(), skipped);
             else if (workspaceChangedCallback != null) workspaceChangedCallback();
