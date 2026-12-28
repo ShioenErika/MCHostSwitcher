@@ -87,6 +87,24 @@ namespace MCHostSwitcher.Core
                 return ctx;
             }
 
+            // Resolve a dropped role folder to its exact parent save, never a sibling.
+            string leaf = Path.GetFileName(normalized);
+            string owner = GetParentDir(normalized);
+            if (string.Equals(leaf, "data", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(Path.GetFileName(owner), "players", StringComparison.OrdinalIgnoreCase))
+            {
+                owner = GetParentDir(owner);
+                leaf = "players";
+            }
+            if ((string.Equals(leaf, "players", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(leaf, "playerdata", StringComparison.OrdinalIgnoreCase)) &&
+                !File.Exists(Path.Combine(normalized, "level.dat")) && !LooksLikeVersionRoot(normalized))
+            {
+                if (string.IsNullOrEmpty(owner) || !BackupPaths.Safe(normalized) ||
+                    !File.Exists(Path.Combine(owner, "level.dat"))) return ctx;
+                normalized = owner;
+            }
+
             // 1. 本身是版本根目录
             if (LooksLikeVersionRoot(normalized))
             {

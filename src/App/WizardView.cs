@@ -468,6 +468,19 @@ namespace MCHostSwitcher.UI
             assetPill.FitToText(155, 12, 26);
         }
 
+        private bool? modern, bound;
+
+        internal void UpdateHostState(WorldHostSnapshot snapshot)
+        {
+            bool? next = snapshot == null ? (bool?)null : snapshot.IsModern;
+            bool? hasRole = snapshot == null ? (bool?)null : snapshot.HostUuid != null;
+            if (modern == next && bound == hasRole) return;
+            modern = next;
+            bound = hasRole;
+            RebuildSteps();
+            ApplyTheme(ThemeManager.Current);
+        }
+
         public void MarkHostCompleted(string badge)
         {
             hostStepBadge = badge;
@@ -520,10 +533,13 @@ namespace MCHostSwitcher.UI
             {
                 stepperHeaderLabel.Text = "按这 3 步做完交接：";
                 steps.Add(new StepDef("1",
+                    modern == null ? "先选择要交接的世界，工具会识别存档结构。" :
+                    modern.Value ? (bound == true ? "新版世界选一键解除房主绑定，无需指定接手人。" : "已经解除绑定，无需再修改。请勿重新开档。") :
                     "核对自己的进度。认得朋友的 UUID 就直接换给他，否则只准备自己的进度，让朋友接手时再换。",
                     "去房主交接 →", MaterialButtonStyle.Tonal,
                     delegate { RaiseNavigate(WizardNavigateEventArgs.ToHost()); }, hostStepBadge));
                 steps.Add(new StepDef("2",
+                    modern == true ? "不要重新开档。自行发送整个世界文件夹，请朋友用原账号打开。" :
                     "把整个世界文件夹压缩发给朋友，告诉他是否已换好。保留本地副本，拿到新地址再迁移。",
                     null, MaterialButtonStyle.Text, null, null));
                 steps.Add(new StepDef("3",
@@ -536,6 +552,8 @@ namespace MCHostSwitcher.UI
                 stepperHeaderLabel.Text = "按这 3 步接手开服：";
                 reminderBanner.Visible = true;
                 steps.Add(new StepDef("1",
+                    modern == null ? "解压到 saves，开档前选择世界并检查绑定状态。" :
+                    modern.Value ? (bound == true ? "已指定自己可跳过。仍绑定朋友时，先解除绑定再开档。" : "已按账号自动匹配，使用原账号开档即可。") :
                     "解压到 saves，核对当前房主的 UUID。已经是自己就跳过，否则选自己的角色接手。",
                     "核对房主 →", MaterialButtonStyle.Filled,
                     delegate { RaiseNavigate(WizardNavigateEventArgs.ToHost()); }, hostStepBadge));

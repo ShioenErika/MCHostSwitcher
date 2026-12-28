@@ -49,7 +49,8 @@ Write-Host '=== Compiling V101RegressionTests ==='
     /reference:System.IO.Compression.FileSystem.dll `
     $core `
     $app `
-    (Join-Path $PSScriptRoot 'tests\V101RegressionTests.cs')
+    (Join-Path $PSScriptRoot 'tests\V101RegressionTests.cs') `
+    (Join-Path $PSScriptRoot 'tests\V110RegressionTests.cs')
 if ($LASTEXITCODE -ne 0) {
     throw "V101RegressionTests build failed with exit code $LASTEXITCODE."
 }

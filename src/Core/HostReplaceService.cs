@@ -116,6 +116,13 @@ namespace MCHostSwitcher.Core
         public string LevelPath { get; set; }
         public string PlayerDataDir { get; set; }
         public int DataVersion { get; set; }
+        public bool IsModern { get; internal set; }
+        public string VersionName { get; internal set; }
+        public string VersionWarning { get; internal set; }
+        internal string RosterHash;
+        public int UnusableCount { get { return Players.Count(p => !p.ParseOk); } }
+        public int MatchedNames { get { return Players.Count(p => p.ParseOk && !string.IsNullOrEmpty(p.PlayerName)); } }
+        public string CacheWarning { get; internal set; }
         public bool HasPlayerTag { get; set; }
         public string HostUuid { get; set; }
         public string HostName { get; set; }
@@ -157,6 +164,7 @@ namespace MCHostSwitcher.Core
         {
             get
             {
+                if (IsModern) return HostUuid == null ? "未绑定 · 按账号读取" : "已绑定";
                 switch (OldHostSyncStatus)
                 {
                     case OldHostSyncStatus.Matches:
@@ -178,7 +186,7 @@ namespace MCHostSwitcher.Core
         }
     }
 
-    public enum HostAction { Replace, Sync, RestoreSelf }
+    public enum HostAction { Replace, Sync, RestoreSelf, Unbind, Bind }
 
     public sealed class HostReplaceOptions
     {
@@ -188,6 +196,7 @@ namespace MCHostSwitcher.Core
         public bool SyncOldHostToPlayerData { get { return sync == true; } set { sync = value; } }
         internal bool HasChoice { get { return sync.HasValue; } }
         public HostAction Action { get; set; }
+        public bool ConfirmUnusablePlayers { get; set; }
         public bool ConfirmRepair { get; set; }
         public bool ConfirmRestoreSelf { get; set; }
         public WorldHostSnapshot Preview { get; set; }
@@ -266,12 +275,22 @@ namespace MCHostSwitcher.Core
                 HostBackup.CheckPath(snap.PlayerDataDir);
                 PlayerNameCache cache = PlayerNameCache.LoadFromFiles(ctx.UserCachePath, ctx.UsernameCachePath);
                 snap.NameCacheCount = cache.Count;
+                snap.CacheWarning = cache.Warning;
 
                 byte[] raw = HostBackup.Read(snap.LevelPath);
                 HostData level = HostData.Level(raw);
                 snap.LevelHash = HostBackup.Hash(raw);
                 snap.LevelDatModified = File.GetLastWriteTime(snap.LevelPath);
                 snap.DataVersion = level.Version;
+                snap.VersionName = level.VersionName;
+                snap.IsModern = WorldLayout.IsReferenceWorld(level, snap.WorldDir);
+                snap.VersionWarning = WorldLayout.VersionWarning(level, snap.IsModern);
+                if (snap.IsModern)
+                {
+                    snap.PlayerDataDir = WorldLayout.ModernDirectory(snap.WorldDir);
+                    snap.HostUuid = level.Binding;
+                    snap.HostName = cache.Lookup(level.Binding);
+                }
                 snap.HasPlayerTag = level.Player != null;
                 snap.OldHostSyncStatus = OldHostSyncStatus.NoHostPlayerTag;
                 if (snap.HasPlayerTag)
@@ -294,7 +313,13 @@ namespace MCHostSwitcher.Core
                     {
                         if (!UuidFileRegex.IsMatch(Path.GetFileName(file).ToLowerInvariant())) continue;
                         PlayerRecord rec = ReadPlayerRecord(file, cache, snap.HostUuid);
+                        if (snap.IsModern)
+                        {
+                            if (rec.FileHash == null) throw new IOException("无法核验玩家原件：" + file);
+                            if (rec.IsLegacyUuid) { rec.ParseOk = false; rec.Problem = "新版角色缺少整数数组 UUID。"; }
+                        }
                         snap.Players.Add(rec);
+                        if (snap.IsModern) continue;
                         if (!rec.IsCurrentHost) continue;
                         if (snap.OldHostPlayerDataExists) throw new IOException("发现重复房主文件，已停止。");
                         snap.OldHostPlayerDataExists = true;
@@ -308,6 +333,20 @@ namespace MCHostSwitcher.Core
                             rec.Modified < snap.LevelDatModified ? OldHostSyncStatus.PlayerDataOlderAndMismatch :
                             OldHostSyncStatus.HashMismatch;
                     }
+                }
+                if (snap.IsModern)
+                {
+                    if (snap.Players.GroupBy(p=>p.FileUuid).Any(g=>g.Count()>1) ||
+                        snap.Players.Where(p=>!string.IsNullOrEmpty(p.InnerUuid)).GroupBy(p=>p.InnerUuid).Any(g=>g.Count()>1))
+                        throw new IOException("玩家 UUID 重复，无法确认角色归属。");
+                    var current = snap.Players.SingleOrDefault(p=>p.IsCurrentHost);
+                    if (snap.HostUuid != null && (current == null || !current.ParseOk))
+                        throw new IOException("当前绑定的玩家文件缺失或损坏，请检查备份：" +
+                            Path.Combine(snap.PlayerDataDir, snap.HostUuid + ".dat") +
+                            (current == null ? "" : " " + current.Problem));
+                    if (current != null) snap.HostPlayerSummary = current.Summary;
+                    snap.RosterHash = WorldLayout.Digest(snap.Players.Select(p=>
+                        new KeyValuePair<string,string>(Path.GetFileName(p.FilePath), p.FileHash)));
                 }
                 snap.Players.Sort(delegate(PlayerRecord x, PlayerRecord y)
                 {
@@ -338,6 +377,8 @@ namespace MCHostSwitcher.Core
                     ContainsIgnoreCase(p.FileUuid, q) ||
                     ContainsIgnoreCase(p.InnerUuid, q) ||
                     ContainsIgnoreCase(p.UuidVersionLabel, q) ||
+                    (q == "离线" && p.UuidVersionLabel == "UUID v3") ||
+                    (q == "正版" && p.UuidVersionLabel == "UUID v4") ||
                     ContainsIgnoreCase(p.Dimension, q))
                 {
                     filtered.Add(p);
@@ -355,6 +396,13 @@ namespace MCHostSwitcher.Core
                 WorkspaceContext ctx = options.Workspace ?? WorkspaceLocator.Resolve(options.WorldDir);
                 WorldHostSnapshot snap = InspectWorld(options.WorldDir, ctx);
                 if (snap.Errors.Count > 0) throw new IOException(snap.Errors[0]);
+                if (snap.IsModern)
+                {
+                    ExecuteBinding(options, snap, ctx, result);
+                    return result;
+                }
+                if (options.Action == HostAction.Unbind || options.Action == HostAction.Bind)
+                    throw new IOException("旧版存档不能修改房主引用。");
                 PlayerRecord candidate = null;
                 if (options.Action == HostAction.Replace)
                 {
@@ -405,6 +453,37 @@ namespace MCHostSwitcher.Core
             }
             catch (Exception ex) { result.Log.Add(ex.Message); }
             return result;
+        }
+
+        private static void ExecuteBinding(HostReplaceOptions options, WorldHostSnapshot snap, WorkspaceContext ctx, HostReplaceResult result)
+        {
+            if (options.Action != HostAction.Unbind && options.Action != HostAction.Bind)
+                throw new IOException("新版世界请使用解除绑定或高级指定，不能执行旧版换主。");
+            var seen = options.Preview;
+            if (seen == null || !seen.IsModern || seen.Errors.Count != 0 || !HostBackup.Same(seen.WorldDir,snap.WorldDir) ||
+                seen.LevelHash != snap.LevelHash || seen.RosterHash != snap.RosterHash)
+                throw new IOException("预览已失效，世界或角色有变化，请重新核对。");
+            string next = null;
+            if (options.Action == HostAction.Bind)
+            {
+                var player = snap.Players.SingleOrDefault(p => HostBackup.Same(p.FilePath, options.TargetPlayerFilePath));
+                if (player == null || !player.ParseOk) throw new IOException("请选择本世界中有效的角色文件。");
+                next = player.FileUuid;
+            }
+            if (next == snap.HostUuid)
+            {
+                result.NoChange = true;
+                result.Log.Add("绑定状态未改变，无需写入。");
+                return;
+            }
+            if (next == null && snap.UnusableCount > 0 && !options.ConfirmUnusablePlayers)
+                throw new IOException("有异常玩家文件，请核对后确认。");
+            // Binding edits only change the level reference. Older guests may not
+            // have rejoined since a world upgrade; report this without blocking.
+            if (snap.DataVersion > 0 && snap.Players.Any(p => p.ParseOk &&
+                (next == null || p.FileUuid == next || p.IsCurrentHost) && DifferentVersion(snap.DataVersion,p.DataVersion)))
+                result.Log.Add("角色和世界的数据版本不同，此操作不会转换玩家文件。");
+            HostBackup.ExecuteBinding(snap, next, options, ctx, result);
         }
 
         private static bool DifferentVersion(int world, int player)

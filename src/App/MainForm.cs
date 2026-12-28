@@ -108,7 +108,7 @@ namespace MCHostSwitcher
         {
             SuspendLayout();
 
-            Text = "MC 联机换房主工具箱 v1.0.1";
+            Text = "MC 联机换房主工具箱 v1.1.0";
             try
             {
                 loadedAppIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
@@ -189,7 +189,7 @@ namespace MCHostSwitcher
             titleFlow.Controls.Add(appTitleLabel);
 
             versionPill = new StatusPill();
-            versionPill.Text = "v1.0.1";
+            versionPill.Text = "v1.1.0";
             versionPill.Variant = PillVariant.Neutral;
             versionPill.FitToText(42, 8, 22);
             versionPill.Margin = ThemeManager.SPad(0, 0, 8, 0);
@@ -220,6 +220,7 @@ namespace MCHostSwitcher
             refreshBtn.Margin = ThemeManager.SPad(0, 0, 6, 0);
             refreshBtn.Click += delegate
             {
+                wizardView.ResetStepStatuses();
                 ReloadWorkspaceAsync();
                 ShowToast("正在重新读取目录…", PillVariant.Info);
             };
@@ -394,9 +395,12 @@ namespace MCHostSwitcher
             hostView.SetBusy = SetHeaderBusy;
             hostView.WorldChanged = wizardView.ResetStepStatuses;
             xaeroView.MapChanged = wizardView.ResetMapStatus;
-            hostView.OperationCompleted = delegate(bool replaced)
+            hostView.WorldInspected = wizardView.UpdateHostState;
+            hostView.OperationCompleted = delegate(HostAction action)
             {
-                wizardView.MarkHostCompleted(replaced ? "已完成" : "已同步");
+                wizardView.MarkHostCompleted(action == HostAction.Bind ? "已指定" :
+                    action == HostAction.Unbind ? "已解除" : action == HostAction.RestoreSelf ? "已恢复本人" :
+                    action == HostAction.Sync ? "已同步" : "已换主");
                 RefreshWorkspaceAfterMutation(hostView);
             };
             xaeroView.OperationCompleted = delegate(ConversionDirection dir, bool skipped)
@@ -602,6 +606,7 @@ namespace MCHostSwitcher
         private void ReloadWorkspaceAsync(Control skipView)
         {
             UpdateHeaderWorkspaceDisplay();
+            if (skipView != hostView) hostView.InvalidatePreview(true);
             int gen = Interlocked.Increment(ref reloadGeneration);
             WorkspaceContext ctxCopy = workspace;
 
@@ -827,6 +832,7 @@ namespace MCHostSwitcher
                 if (dlg.WasMutated)
                 {
                     ReloadWorkspaceAsync();
+                    wizardView.ResetStepStatuses();
                     ShowToast("已刷新工作区状态", PillVariant.Info);
                 }
             }
@@ -843,7 +849,7 @@ namespace MCHostSwitcher
             if (e.Data.GetDataPresent(DataFormats.FileDrop))
             {
                 string[] paths = (string[])e.Data.GetData(DataFormats.FileDrop);
-                if (paths != null && paths.Length > 0 && Directory.Exists(paths[0]))
+                if (paths != null && paths.Length == 1 && Directory.Exists(paths[0]))
                 {
                     e.Effect = DragDropEffects.Link;
                     dragOverlay.Visible = true;
@@ -863,9 +869,15 @@ namespace MCHostSwitcher
         {
             dragOverlay.Visible = false;
             string[] paths = (string[])e.Data.GetData(DataFormats.FileDrop);
-            if (paths != null && paths.Length > 0 && Directory.Exists(paths[0]))
+            if (paths != null && paths.Length == 1 && Directory.Exists(paths[0]))
             {
-                workspace = WorkspaceLocator.Resolve(paths[0]);
+                var resolved = WorkspaceLocator.Resolve(paths[0]);
+                if (resolved.Mode == WorkspaceMode.NotFound)
+                {
+                    ShowToast("未识别此目录，请拖入含 level.dat 的完整世界文件夹。",PillVariant.Warning);
+                    return;
+                }
+                workspace = resolved;
                 wizardView.ResetStepStatuses();
                 ReloadWorkspaceAsync();
                 ShowToast("已拖入目录：" + Path.GetFileName(workspace.DisplayRoot), PillVariant.Success);

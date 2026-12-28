@@ -319,9 +319,10 @@ namespace MCHostSwitcher.UI
             string backup,
             string hostLabel,
             string targetLabel,
-            bool canContinue)
+            bool canContinue, bool? receiving)
         {
-            string title = action == HostAction.Replace
+            string title = action == HostAction.Unbind ? "已解除房主绑定" :
+                action == HostAction.Bind ? "已指定房主" : action == HostAction.Replace
                 ? "已换主"
                 : action == HostAction.RestoreSelf
                     ? "已恢复本人进度"
@@ -331,10 +332,17 @@ namespace MCHostSwitcher.UI
             {
                 bool ftb = Directory.Exists(Path.Combine(world, "ftbquests")) || Directory.Exists(Path.Combine(world, "ftbteams"));
                 string summary;
-                if (action == HostAction.Replace)
+                if (action == HostAction.Replace || action == HostAction.Bind || action == HostAction.Unbind)
                 {
-                    summary = "已将房主设为 " + targetLabel + "。\n" +
-                        "请把整个世界文件夹发给朋友，对方只需核对，无需再次替换。发出前请勿重新进入该世界。";
+                    bool unbound = action == HostAction.Unbind;
+                    summary = unbound ? "已解除绑定，下一次开档按登录账号读取角色。游戏会重新绑定开档账号。" :
+                        "已指定 " + targetLabel + "。请由对应账号首先开档。";
+                    if (receiving != true)
+                        summary += "\n准备发送：请直接发送整个世界文件夹，发送前请勿再次开档。";
+                    if (receiving != false)
+                        summary += "\n我来开档：请用原联机账号进入。UUID 变化时可能出现新角色。";
+                    if (action != HostAction.Replace)
+                        summary += "\n备份仅用于撤销世界设置变更，未备份背包等玩家数据。";
                 }
                 else if (action == HostAction.RestoreSelf)
                 {
@@ -349,7 +357,7 @@ namespace MCHostSwitcher.UI
                 string text = summary +
                     "\n\n世界存档路径\n" + world +
                     (ftb
-                        ? "\n\nFTB 任务提示\n检测到 ftbquests / ftbteams 目录：请发送整个世界文件夹，保留任务和队伍数据。\n" +
+                        ? "\n\nFTB 任务提示\n检测到 ftbquests / ftbteams 目录：请保留整个世界文件夹中的任务和队伍数据。\n" +
                           "双方请使用相同整合包、原账号 UUID 和原队伍。换房主不会自动转让 FTB 队长、合并奖励或转移身份，工具备份也不包含这些独立数据。"
                         : "\n\n地图需在各自电脑上单独迁移，不需要互发地图。") +
                     "\n\n本次备份\n" + backup;

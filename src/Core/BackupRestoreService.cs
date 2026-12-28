@@ -13,7 +13,9 @@ namespace MCHostSwitcher.Core
         HostSyncOnly,
         XaeroHostToGuest,
         XaeroGuestToHost,
-        XaeroGuestToGuest
+        XaeroGuestToGuest,
+        HostUnbind,
+        HostBind
     }
 
     public sealed class BackupRecord
@@ -24,8 +26,17 @@ namespace MCHostSwitcher.Core
         public DateTime Timestamp { get; set; }
         public DateTime ManifestLastWriteUtc { get; set; }
         public WorkspaceContext Workspace { get; internal set; }
-        public bool Legacy { get { return GetFirst("Schema") != "2"; } }
-        public bool IsHost { get { return Type == BackupRecordType.HostReplace || Type == BackupRecordType.HostSyncOnly; } }
+        public bool Unsupported
+        {
+            get
+            {
+                string schema = GetFirst("Schema");
+                return Legacy && (IsBinding || (schema.Length > 0 && schema != "1"));
+            }
+        }
+        public bool IsBinding { get { return Type == BackupRecordType.HostBind || Type == BackupRecordType.HostUnbind; } }
+        public bool Legacy { get { return GetFirst("Schema") != (IsBinding ? "3" : "2"); } }
+        public bool IsHost { get { return IsBinding || Type == BackupRecordType.HostReplace || Type == BackupRecordType.HostSyncOnly; } }
         public bool Pending { get { return !Legacy && !IsRestored && GetFirst("Status") != "Complete" && GetFirst("Status") != "RolledBack"; } }
         public string StateText { get { return IsRestored ? "已还原" : Legacy ? "旧版 · 只读" : Pending ? "需要恢复" : GetFirst("Status") == "RolledBack" ? "已回滚" : "待检查"; } }
         public bool IsRestored { get; set; }
@@ -38,6 +49,8 @@ namespace MCHostSwitcher.Core
             {
                 switch (Type)
                 {
+                    case BackupRecordType.HostUnbind: return "解除绑定";
+                    case BackupRecordType.HostBind: return "指定房主";
                     case BackupRecordType.HostReplace: return "房主替换";
                     case BackupRecordType.HostSyncOnly: return "房主同步";
                     case BackupRecordType.XaeroHostToGuest: return "Xaero 主机→从机";
@@ -167,6 +180,14 @@ namespace MCHostSwitcher.Core
                 info.DetailText = "备份记录为空。";
                 info.CanRestore = false;
                 info.CanDelete = false;
+                return info;
+            }
+            if (record.Unsupported)
+            {
+                info.HealthState = BackupHealthState.LegacyReadOnly;
+                info.StateLabel = "格式不支持";
+                info.DetailText = "无法核对备份格式，已禁止自动还原与删除。";
+                info.CanRestore = info.CanDelete = false;
                 return info;
             }
             if (record.IsRestored)
@@ -314,7 +335,15 @@ namespace MCHostSwitcher.Core
                 }
 
                 string typeStr = rec.GetFirst("Type");
-                if (string.Equals(typeStr, "HostReplace", StringComparison.OrdinalIgnoreCase))
+                if (typeStr == "HostUnbind" || typeStr == "HostBind")
+                {
+                    rec.Type = typeStr == "HostBind" ? BackupRecordType.HostBind : BackupRecordType.HostUnbind;
+                    string old = rec.GetFirst("OldHostUuid"), next = rec.GetFirst("NewHostUuid");
+                    rec.Summary = rec.TypeLabel + "：" + rec.GetFirst("WorldName") + " (" +
+                        (old.Length == 0 ? "未绑定" : ShortUuid(old)) + " → " +
+                        (next.Length == 0 ? "未绑定" : ShortUuid(next)) + ")";
+                }
+                else if (string.Equals(typeStr, "HostReplace", StringComparison.OrdinalIgnoreCase))
                 {
                     rec.Type = BackupRecordType.HostReplace;
                     rec.Summary = "房主替换：" + rec.GetFirst("WorldName") + " (" +
@@ -469,7 +498,7 @@ namespace MCHostSwitcher.Core
                 BackupPaths.CheckTree(target);
                 string path = Path.Combine(target, "backup_manifest.txt");
                 BackupRecord found = File.Exists(path) ? ParseManifest(target, path) : null;
-                if (found == null || found.Pending) throw new InvalidOperationException("记录缺失或操作中断，拒绝清理。");
+                if (found == null || found.Unsupported || found.Pending) throw new InvalidOperationException("记录缺失或操作中断，拒绝清理。");
                 Directory.Delete(target, true);
             }
             return !Directory.Exists(target);

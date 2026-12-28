@@ -18,6 +18,10 @@ namespace MCHostSwitcher.Core
         internal PlayerNbtSummary Summary;
         internal int Version = -1;
         internal string Seed;
+        internal string Binding, VersionName, Series;
+        internal bool Snapshot, VersionConflict;
+        private int referenceStart, referenceEnd;
+        private const string ReferenceKey = "singleplayer_uuid";
 
         private HostData(byte[] raw, bool world, PlayerRecord file)
         {
@@ -34,6 +38,37 @@ namespace MCHostSwitcher.Core
                 tags = NbtReader.Children(bytes, data.Start);
                 NbtTag version = tags.SingleOrDefault(t => t.Name == "DataVersion");
                 if (version != null && version.Type == NbtReader.TagInt) Version = NbtReader.ReadInt(bytes, version.Start);
+                NbtTag description = tags.SingleOrDefault(t => t.Name == "Version");
+                if (description != null && description.Type == NbtReader.TagCompound)
+                {
+                    var fields = NbtReader.Children(bytes, description.Start);
+                    var id = fields.SingleOrDefault(t => t.Name == "Id");
+                    if (id != null && id.Type == NbtReader.TagInt && Version > 0)
+                    {
+                        int declared = NbtReader.ReadInt(bytes,id.Start);
+                        VersionConflict = declared != Version;
+                    }
+                    var name = fields.SingleOrDefault(t => t.Name == "Name");
+                    var series = fields.SingleOrDefault(t => t.Name == "Series");
+                    var snapshot = fields.SingleOrDefault(t => t.Name == "Snapshot");
+                    if (name != null && name.Type == NbtReader.TagString) VersionName = NbtReader.ReadString(bytes, name.Start);
+                    if (series != null && series.Type == NbtReader.TagString) Series = NbtReader.ReadString(bytes, series.Start);
+                    Snapshot = snapshot != null && snapshot.Type == NbtReader.TagByte && bytes[snapshot.Start] != 0;
+                }
+                var refs = tags.Where(t => t.Name == ReferenceKey).ToList();
+                if (refs.Count > 1) throw new IOException("存在重复的 singleplayer_uuid，无法确定房主。");
+                referenceStart = referenceEnd = data.Start;
+                if (refs.Count == 1)
+                {
+                    NbtTag tag = refs[0];
+                    if (tag.Type != NbtReader.TagIntArray || tag.End - tag.Start != 20)
+                        throw new IOException("singleplayer_uuid 必须是长度为 4 的整数数组。");
+                    Binding = NbtReader.UuidFromIntArray(bytes, tag.Start);
+                    if (Binding == Guid.Empty.ToString()) throw new IOException("房主引用为全零 UUID。");
+                    referenceStart = tag.Start - 3 - ReferenceKey.Length;
+                    referenceEnd = tag.End;
+                    if (tags.Any(t => t.Name == "Player")) throw new IOException("新旧房主字段同时存在，请核对世界升级状态。");
+                }
                 NbtTag seed = NbtReader.Find(tags, "RandomSeed");
                 NbtTag settings = NbtReader.Find(tags, "WorldGenSettings");
                 if (settings != null && settings.Type == NbtReader.TagCompound)
@@ -105,8 +140,46 @@ namespace MCHostSwitcher.Core
 
         internal byte[] WithPlayer(HostData source)
         {
+            if (Binding != null)
+                throw new IOException("新版世界不能写入 Data.Player。");
             byte[] insert = Player == null ? NbtReader.Concat(Header, source.Player) : source.Player;
-            byte[] changed = NbtReader.ReplaceRange(bytes, start, stop, insert);
+            return Edit(start, stop, insert);
+        }
+
+        private byte[] ReferenceTag(string uuid)
+        {
+            if (uuid == null) return new byte[0];
+            // UUID text follows network order, unlike Guid.ToByteArray().
+            string hex = Guid.ParseExact(uuid, "D").ToString("N");
+            var tag = new List<byte> { NbtReader.TagIntArray, 0, (byte)ReferenceKey.Length };
+            tag.AddRange(System.Text.Encoding.ASCII.GetBytes(ReferenceKey));
+            tag.AddRange(new byte[] { 0, 0, 0, 4 });
+            for (int i = 0; i < hex.Length; i += 2) tag.Add(Convert.ToByte(hex.Substring(i, 2), 16));
+            return tag.ToArray();
+        }
+
+        internal byte[] WithBinding(string uuid)
+        {
+            if (Player != null || uuid == Guid.Empty.ToString()) throw new IOException("无效的新版房主操作。");
+            return Edit(referenceStart, referenceEnd, ReferenceTag(uuid));
+        }
+
+        internal void VerifyBinding(byte[] raw, string uuid)
+        {
+            HostData actual = Level(raw);
+            int next = referenceStart + ReferenceTag(uuid).Length;
+            byte[] tail = Trailer(actual.end);
+            if (actual.compressed != compressed || actual.Player != null || actual.Binding != uuid ||
+                actual.end != end + next - referenceEnd ||
+                !NbtReader.RegionEquals(bytes, 0, referenceStart, actual.bytes, 0, referenceStart) ||
+                !NbtReader.RegionEquals(bytes, referenceEnd, end - referenceEnd, actual.bytes, next, actual.end - next) ||
+                !NbtReader.RegionEquals(tail, 0, tail.Length, actual.bytes, actual.end, actual.bytes.Length - actual.end))
+                throw new IOException("房主引用、未编辑的 NBT 或尾部校验失败。");
+        }
+
+        private byte[] Edit(int first, int last, byte[] insert)
+        {
+            byte[] changed = NbtReader.ReplaceRange(bytes, first, last, insert);
             int nextEnd = end + changed.Length - bytes.Length;
             byte[] tail = Trailer(nextEnd);
             Buffer.BlockCopy(tail, 0, changed, nextEnd, tail.Length);

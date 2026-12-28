@@ -9,7 +9,7 @@ using System.Windows.Forms;
 using MCHostSwitcher.Core;
 using MCHostSwitcher.UI;
 
-internal static class V101RegressionTests
+internal static partial class V101RegressionTests
 {
     private static int passed;
     private static int failed;
@@ -44,8 +44,9 @@ internal static class V101RegressionTests
         Run("21 Wizard badges cannot follow role or unrelated direction", Test21Wizard);
         Run("22 Compact host panel fits two rows and a three-digit level", Test22CompactHost);
 
+        RunModernTests();
         Console.WriteLine();
-        Console.WriteLine("V101 Regression Tests -> Passed: " + passed + ", Failed: " + failed);
+        Console.WriteLine("V101 + V110 Regression Tests -> Passed: " + passed + ", Failed: " + failed);
         return failed == 0 ? 0 : 1;
     }
 

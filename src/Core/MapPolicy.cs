@@ -54,7 +54,7 @@ namespace MCHostSwitcher.Core
         // A folder left behind by a launcher is not evidence of a populated world.
         static bool HasWorldRegion(string world, CancellationToken token)
         {
-            string region = Path.Combine(world, "region");
+            string region = DimensionRegionLocator.ResolveRegionDirectory(world, "null");
             if (!Directory.Exists(region) || !BackupPaths.Safe(region)) return false;
             foreach (string file in Directory.EnumerateFiles(region, "r.*.*.mca"))
             {
@@ -95,12 +95,13 @@ namespace MCHostSwitcher.Core
             {
                 string save=Path.Combine(Path.GetDirectoryName(root),"saves",v.TargetSaveName);
                 string actual;
-                bool found = File.Exists(Path.Combine(save, "level.dat")) && BackupPaths.Safe(save) &&
-                    XaeroTemplateScanner.TryReadWorldIdFromSave(save, out actual) && actual == v.DetectedWorldId &&
-                    HasWorldRegion(save, o.ScanToken);
-                if (!found)
+                string reason = !BackupPaths.Safe(save) || !File.Exists(Path.Combine(save,"level.dat")) ? "缺少可用的 level.dat" :
+                    !XaeroTemplateScanner.TryReadWorldIdFromSave(save, out actual) ? "没有可读取的世界 ID" :
+                    actual != v.DetectedWorldId ? "世界 ID 不匹配" :
+                    !HasWorldRegion(save, o.ScanToken) ? "未找到已分配区块的主世界区域" : null;
+                if (reason != null)
                 {
-                    string msg="无法确认目标世界（请核对世界 ID、level.dat 和主世界区域）。仅允许保留原图复制："+save;
+                    string msg="无法确认目标世界（" + reason + "）。仅允许保留原图复制："+save;
                     if(o.OutputMode==ConversionOutputMode.InPlaceMove) v.Errors.Add(msg);
                     else v.Warnings.Add(msg);
                 }

@@ -15,6 +15,8 @@ namespace MCHostSwitcher.Core
             uuidToName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         }
 
+        public string Warning { get; private set; }
+
         public int Count
         {
             get { return uuidToName.Count; }
@@ -75,7 +77,7 @@ namespace MCHostSwitcher.Core
                 }
                 catch (Exception)
                 {
-                    // 忽略损坏缓存文件
+                    cache.Warning = "昵称缓存读取失败，请检查文件格式。仍可使用完整 UUID 核对角色。";
                 }
             }
 
@@ -102,7 +104,7 @@ namespace MCHostSwitcher.Core
                 }
                 catch (Exception)
                 {
-                    // 忽略损坏缓存文件
+                    cache.Warning = "昵称缓存读取失败，请检查文件格式。仍可使用完整 UUID 核对角色。";
                 }
             }
 
@@ -130,10 +132,8 @@ namespace MCHostSwitcher.Core
                 Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 int idx = 0;
                 SkipWhitespace(json, ref idx);
-                if (idx >= json.Length || json[idx] != '{')
-                {
-                    return map;
-                }
+                if (idx >= json.Length || json[idx] != '{' || !json.TrimEnd().EndsWith("}"))
+                    throw new FormatException();
                 idx++;
                 while (idx < json.Length)
                 {
@@ -143,6 +143,7 @@ namespace MCHostSwitcher.Core
                         break;
                     }
                     string key = ReadJsonString(json, ref idx);
+                    if (key == null) throw new FormatException();
                     SkipWhitespace(json, ref idx);
                     if (idx < json.Length && json[idx] == ':')
                     {
@@ -168,10 +169,8 @@ namespace MCHostSwitcher.Core
                 List<Dictionary<string, string>> list = new List<Dictionary<string, string>>();
                 int idx = 0;
                 SkipWhitespace(json, ref idx);
-                if (idx >= json.Length || json[idx] != '[')
-                {
-                    return list;
-                }
+                if (idx >= json.Length || json[idx] != '[' || !json.TrimEnd().EndsWith("]"))
+                    throw new FormatException();
                 idx++;
                 while (idx < json.Length)
                 {
@@ -186,7 +185,7 @@ namespace MCHostSwitcher.Core
                     }
                     else
                     {
-                        SkipUnknownValue(json, ref idx);
+                        throw new FormatException();
                     }
                     SkipWhitespace(json, ref idx);
                     if (idx < json.Length && json[idx] == ',')
@@ -200,10 +199,7 @@ namespace MCHostSwitcher.Core
             private static Dictionary<string, string> ParseFlatObject(string json, ref int idx)
             {
                 Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                if (idx >= json.Length || json[idx] != '{')
-                {
-                    return map;
-                }
+                if (idx >= json.Length || json[idx] != '{') throw new FormatException();
                 idx++;
                 while (idx < json.Length)
                 {
@@ -214,6 +210,7 @@ namespace MCHostSwitcher.Core
                         break;
                     }
                     string key = ReadJsonString(json, ref idx);
+                    if (key == null) throw new FormatException();
                     SkipWhitespace(json, ref idx);
                     if (idx < json.Length && json[idx] == ':')
                     {

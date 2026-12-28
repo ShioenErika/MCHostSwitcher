@@ -506,7 +506,7 @@ internal static class UnifiedTests
         PlayerNbtSummary summary = NbtReader.TryExtractPlayerSummary(nbt, tags);
         AssertTrue(summary.IsLegacyUuid, "should flag legacy UUID");
         AssertEqual(g.ToString().ToLowerInvariant(), summary.InnerUuid, "legacy UUID parsed");
-        AssertEqual("v4 正版", summary.UuidVersionLabel, "v4 label");
+        AssertEqual("UUID v4", summary.UuidVersionLabel, "v4 label");
         AssertEqual("35", summary.XpLevel.ToString(), "XpLevel");
         AssertEqual("minecraft:the_nether (-1)", summary.Dimension, "int dimension -1");
         AssertTrue(summary.HasPos && Math.Abs(summary.PosX - 100.5) < 0.01, "Pos parsed");

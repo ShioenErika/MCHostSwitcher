@@ -476,6 +476,9 @@ namespace MCHostSwitcher.Core
 
             string worldSaveDir = ResolveAutoWorldSaveDir(options);
             bool hasWorldSaveDir = !string.IsNullOrEmpty(worldSaveDir) && Directory.Exists(worldSaveDir);
+            bool unverifiedTerrain = options.EnableOfflineMcaGeneration && hasWorldSaveDir &&
+                (Directory.Exists(WorldLayout.ModernDirectory(worldSaveDir)) ||
+                Directory.Exists(Path.Combine(worldSaveDir,"dimensions","minecraft","overworld")));
             if (options.EnableOfflineMcaGeneration && hasWorldSaveDir)
             {
                 result.ResolvedWorldSaveDir = worldSaveDir;
@@ -547,6 +550,13 @@ namespace MCHostSwitcher.Core
                 }
 
                 anyMissingNative = true;
+                if (unverifiedTerrain)
+                {
+                    result.IncompleteDimensions.Add(dimensionName);
+                    incompleteSet.Add(dimensionName);
+                    result.Warnings.Add(dimensionName + " 缺少原生地图。新版区块格式尚未验证，已跳过离线补图，保留航点。");
+                    continue;
+                }
                 if (options.EnableOfflineMcaGeneration && hasWorldSaveDir)
                 {
                     string regionDir = DimensionRegionLocator.ResolveRegionDirectory(worldSaveDir, dimensionName);

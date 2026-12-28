@@ -366,6 +366,7 @@ namespace MCHostSwitcher.UI
         private static string InitialStateText(BackupRecord rec)
         {
             if (rec.IsRestored) return "已还原";
+            if (rec.Unsupported) return "格式不支持";
             if (rec.Legacy) return "旧版待核对";
             if (rec.Pending) return "需要恢复";
             if (string.Equals(rec.GetFirst("Status"), "RolledBack", StringComparison.OrdinalIgnoreCase)) return "已回滚";
@@ -415,7 +416,7 @@ namespace MCHostSwitcher.UI
 
             StatusPill typePill = new StatusPill();
             typePill.Text = rec.TypeLabel;
-            typePill.Variant = rec.Type == BackupRecordType.HostReplace || rec.Type == BackupRecordType.HostSyncOnly
+            typePill.Variant = rec.IsHost
                 ? PillVariant.Info
                 : PillVariant.Neutral;
             typePill.FitToText(68, 10, 22);
@@ -492,7 +493,7 @@ namespace MCHostSwitcher.UI
             BackupRecord rec = selectedItem.Record;
             BackupInspection info = selectedItem.Inspection;
             restoreBtn.Enabled = info != null && info.CanRestore;
-            deleteBtn.Enabled = info != null ? info.CanDelete : !rec.Pending;
+            deleteBtn.Enabled = info != null ? info.CanDelete : !rec.Pending && !rec.Unsupported;
             openBtn.Enabled = Directory.Exists(rec.BackupDir);
 
             string stateLine = info != null ? info.StateLabel : InitialStateText(rec);

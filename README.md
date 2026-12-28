@@ -2,19 +2,41 @@
 
 ![今晚换你开服？Steve 把房主交给 Alex，带上背包和地图。](docs/images/handover.gif)
 
-[**↓ 下载 Windows 版 ZIP · v1.0.1**](https://github.com/ShioenErika/MCHostSwitcher/releases/download/v1.0.1/MCHostSwitcher-v1.0.1-win-anycpu.zip)　·　[最新版本与校验文件](https://github.com/ShioenErika/MCHostSwitcher/releases/latest)　·　[更新日志](CHANGELOG.md)
+[**↓ 下载 Windows 版 ZIP · v1.1.0**](https://github.com/ShioenErika/MCHostSwitcher/releases/download/v1.1.0/MCHostSwitcher-v1.1.0-win-anycpu.zip)　·　[最新版本与校验文件](https://github.com/ShioenErika/MCHostSwitcher/releases/latest)　·　[更新日志](CHANGELOG.md)
 
 朋友把存档发来了。你一进游戏，身上穿着他的盔甲，自己跑了半个月的地图却一片黑。标着「家」的航点呢？
 
 这个工具帮你处理 Minecraft Java 版联机时的两件事。
 
-- **换房主**。选自己的角色接手世界，旧房主也能在交接前核对并同步背包和等级。
+- **换房主**。v1.1.0 自动识别每个世界的数据结构。新版世界默认解除绑定，旧版世界保留按角色换主和进度同步。
 - **搬地图**。换人开服、换 IP，或把标好的航点单独分享给队友，都能用本机的 Xaero 数据完成。没装 Xaero 就跳过这一步。
 
 > [!IMPORTANT]
 > **收到存档，先别进游戏。** 留好原始压缩包。换房主、搬地图或还原备份前，都要完全退出 Minecraft。选错了？先看[如何还原与管理备份](#如何还原与管理备份)。
 
-> **2026-12-27 · v1.0.1 修订版**　此前下载过 v1.0.1 的玩家请重新下载并替换 EXE。此次修复原地迁移核验、离线补图零产出、向导状态和小窗口玩家列表。版本号和下载地址不变，请使用最新校验清单。
+> **升级到 v1.1.0**　退出工具，解压下载的 ZIP，替换原有 EXE 即可。已有备份目录请保留在原位置。
+
+## v1.1.0 新旧存档自动识别与一键解绑
+
+支持 Java 版单人世界和开放局域网的内置服务器。工具不修改专用服权限，也不负责压缩或传输世界。
+
+### 新版世界怎样交接
+
+[Java 26.1 起的存档结构](https://www.minecraft.net/en-us/article/minecraft-java-edition-26-1)将角色统一存放在 `players/data/<UUID>.dat`。本地房主引用位于 `level.dat → Data → singleplayer_uuid`。工具按每个世界的房主字段和玩家目录识别新旧结构。删除绑定后仍能通过 `players/data` 识别新版。没有游戏版本白名单或写入上限。较新版本、快照、版本号缺失或与结构不符时会提示风险，请保留完整世界副本。新旧结构冲突、证据不足或当前绑定损坏时停止写入。
+
+1. **原房主**保存退出，在副本上操作。拖入世界或其 `players/data` 目录，在「房主交接」核对世界名和路径。点「一键解除房主绑定」并确认，无需选中玩家。工具只改 `level.dat`，不会交换背包、进度或统计文件。
+2. 完成后点「定位世界存档」，自行把整个世界交给朋友。**发送前请勿再进这份世界**，游戏加载时就可能重新写入绑定。用工具复查即可。
+3. **接手人**在首次开档前核对状态。「未绑定」时直接用原联机账号打开。若朋友没处理，自己也可以先解除。原房主和接手人只需一人操作。下次换人前用最新副本重新交接。
+
+**高级选项**只在需要指定一份已有角色时使用。选择「高级选项 · 手动指定」，选中有效玩家，核对完整 UUID 后点「指定所选角色为房主」。若实际开档账号与所选 UUID 不同，保存时可能覆盖开档账号本来的进度。已经误开过的世界，请先留存现状，从未打开的完整备份重新操作。
+
+**解除后出现新角色**通常需要核对登录 UUID、离线名字、启动器及账号类型。未加入过的玩家可能得到新角色。缓存姓名只供识别，缺少角色文件时不能靠昵称恢复。新版无「仅同步当前房主」或「从玩家文件恢复当前房主」按钮。
+
+**备份与恢复**　新版房主操作保存原始 `level.dat` 和角色核验摘要。只有当前世界主文件和角色清单、内容仍符合该次操作后的记录时，才可立即撤销。继续游玩后要交还朋友，请从最新世界再次解除。工具备份不包含完整世界或全部角色原件。
+
+## v1.2.0 规划 · Xaero 地图兼容性
+
+下一版将优先适配区域格式 7.8、历史地图目录和跨版本航点迁移，并验证新版离线补图。v1.1.0 的地图迁移与分享尚不能读取 7.8 格式的原生转换区域。若工具提示已有区域无效或缺失，请保留源图。
 
 ## v1.0.1 更新亮点
 
@@ -51,8 +73,8 @@
 MyModpack/
 ├─ saves/
 │  └─ SurvivalWorld-2026/
-│     ├─ level.dat       ← 包含当前房主数据
-│     └─ playerdata/     ← 每位玩家各自的角色文件
+│     ├─ level.dat       ← 世界设置和房主数据或引用
+│     └─ playerdata/     ← 旧版角色目录，新版为 players/data/
 └─ xaero/
    ├─ world-map/         ← 大地图
    └─ minimap/           ← 航点
@@ -66,18 +88,20 @@ MyModpack/
 
 ## 新房主接手
 
+新版请按[新版世界怎样交接](#新版世界怎样交接)操作。以下为旧版流程。
+
 **解压后先核对房主，再进世界。** 工具会先备份，再按你的选择修改 `level.dat`（以及必要的 `playerdata`）。
 
 1. 把朋友发来的世界解压到 `saves`。以 `SurvivalWorld-2026` 为例，解压后应能看到 `saves\SurvivalWorld-2026\level.dat`，中间别多套一层文件夹。
 2. 打开「房主交接」，选刚解压的存档。**列表默认不选任何人**，如果朋友已经帮你换好房主，核对顶部当前房主 UUID 后就可以跳过这一步。还没出现新存档？点右上角「刷新」。
 3. 若需要换成自己，手动点选自己的角色，核对账号类型、等级、背包条目和完整 UUID。选择当前房主自身不能走普通换主路径；确需用 `playerdata` 覆盖本人本地进度时，请使用独立的 **「从玩家文件恢复当前房主」** 按钮并二次确认。
 
-**两个 Alex，选哪一个？** 如果你用正版账号玩，昨天下线时是 48 级，就选图里的第一行。离线登录的玩家要核对离线那一行。
+**两个 Alex，选哪一个？** 核对完整 UUID、等级、背包和坐标。下图为旧版示例。
 
 ![同名账号示意图，第一行是 v4 正版 Alex，48 级。第二行是 v3 离线 Alex，0 级。](docs/images/choose-player.png)
 
 > [!TIP]
-> `v4 正版`、`v3 离线` 是工具按 UUID 版本给出的提示。拿不准时，看列表下方的**完整 UUID、维度和坐标**。如果提示 UUID 与文件名不符、数据版本不同，或角色文件损坏，请先取消并核对存档来源。
+> v1.1.0 只显示 `UUID v4` 或 `UUID v3` 等版本提示，不能据此确认登录身份。拿不准时，看列表下方的**完整 UUID、维度和坐标**。如果提示 UUID 与文件名不符、数据版本不同，或角色文件损坏，请先取消并核对存档来源。
 
 点 **「换成选中玩家」**，在确认框里核对名字、完整 UUID 和读写方向，再确认写入。看到**已换主**且校验通过，房主就换好了。
 
@@ -101,7 +125,7 @@ MyModpack/
 
 ## 旧房主交接
 
-**有两种交接方式，挑一种说清楚给朋友就行。**
+新版请优先[解除绑定](#新版世界怎样交接)。**旧版有两种交接方式，挑一种说清楚给朋友就行。**
 
 - **方式一：你直接帮朋友换好房主**。在「房主交接」核对朋友的完整 UUID 并换成他，发出前不要再重新进入该世界，提醒朋友「直接核对即可，不用再换」。
 - **方式二：只同步自己的进度，让朋友接手时再换**。在「房主交接」点 **「仅同步当前房主」**。若两份进度不同，按实际情况二选一；选择「保留玩家文件进度」时不会修改任何文件，也不会生成虚假备份，请记得把你的选择告诉朋友。即使 `playerdata` 目录为空或缺失，也允许创建第一份玩家文件。
@@ -138,6 +162,8 @@ MyModpack/
 [查看完整地图迁移界面](docs/images/xaero-convert.png)
 
 ### 从存档离线补图（.mca）
+
+v1.1.0 可识别新版原版维度的区域路径。新版区块格式的离线补图尚未通过验证，预检将跳过，已存在的原生地图优先。原地迁移仍需核对世界 ID 和有效区域。
 
 当「主机 → 从机」或「分享地图」中某个维度缺少 `cm$converted` 原生大地图时，可以直接点预检区的 **「选择补图维度」**（或在「进阶选项」勾选 **「从存档离线补图（.mca）」**）：
 
@@ -185,7 +211,7 @@ MyModpack/
 <details>
 <summary>只有「未知玩家」，或者列表里没有我</summary>
 
-昵称来自 `usercache.json` 或 `usernamecache.json`。先试试拖入整个版本根目录，或点「房主交接」右上角的「加载 usercache」。名字缓存只能帮你认出角色；如果存档的 `playerdata` 里确实缺少你的 UUID 对应的 `.dat`，请旧房主检查原存档和备份。
+昵称来自 `usercache.json` 或 `usernamecache.json`。先试试拖入整个版本根目录，或点「房主交接」右上角的「加载 usercache」。名字缓存只能帮你认出角色；如果存档的 `playerdata`（新版 `players/data`）里确实缺少你的 UUID 对应的 `.dat`，请旧房主检查原存档和备份。
 
 </details>
 
@@ -213,10 +239,10 @@ MyModpack/
 - Minecraft Java 版：支持现代存档 UUID 与字符串维度，也兼容 1.15 及更早存档中的 `UUIDMost`、`UUIDLeast` 和整数维度。
 - Xaero’s World Map（区域格式 v6.8，洞穴迁移策略基于 1.39.2 核对）与 Xaero’s Minimap（死亡点过滤基于 25.0.0 核对）。
 
-程序未签名。如果 Windows 弹出 SmartScreen 提示，请核对下载来源。可在 ZIP 所在文件夹打开 PowerShell，运行下面的命令，将结果与[同一版本的 SHA256SUMS.txt](https://github.com/ShioenErika/MCHostSwitcher/releases/download/v1.0.1/SHA256SUMS.txt) 中 ZIP 那一行比对。若不一致，请勿运行。
+程序未签名。如果 Windows 弹出 SmartScreen 提示，请核对下载来源。可在 ZIP 所在文件夹打开 PowerShell，运行下面的命令，将结果与[同一版本的 SHA256SUMS.txt](https://github.com/ShioenErika/MCHostSwitcher/releases/download/v1.1.0/SHA256SUMS.txt) 中 ZIP 那一行比对。若不一致，请勿运行。
 
 ```powershell
-Get-FileHash .\MCHostSwitcher-v1.0.1-win-anycpu.zip -Algorithm SHA256
+Get-FileHash .\MCHostSwitcher-v1.1.0-win-anycpu.zip -Algorithm SHA256
 ```
 
 </details>
@@ -230,14 +256,14 @@ Get-FileHash .\MCHostSwitcher-v1.0.1-win-anycpu.zip -Algorithm SHA256
 # 编译 MCHostSwitcher.exe
 .\build.ps1
 
-# 自包含单元测试与 v1.0.1 回归测试（无需真实存档）
+# 自包含单元测试与 v1.0.1、v1.1.0 回归测试（无需真实存档）
 .\test.ps1
 
 # 可选集成测试，读取本地整合包并在临时副本中操作
 .\test.ps1 -FixturePath "D:\MC\MyModpack"
 
 # 在 release 文件夹生成 ZIP 和 SHA256SUMS.txt
-.\release.ps1 -Version 1.0.1
+.\release.ps1 -Version 1.1.0
 ```
 
 </details>

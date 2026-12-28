@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.IO.Compression;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -253,9 +254,20 @@ namespace MCHostSwitcher.Core
             {
                 return null;
             }
-            if (string.Equals(xaeroDimFolder, "null", StringComparison.OrdinalIgnoreCase))
+            string vanilla = string.Equals(xaeroDimFolder, "null", StringComparison.OrdinalIgnoreCase) ? "overworld" :
+                string.Equals(xaeroDimFolder, "DIM-1", StringComparison.OrdinalIgnoreCase) ? "the_nether" :
+                string.Equals(xaeroDimFolder, "DIM1", StringComparison.OrdinalIgnoreCase) ? "the_end" : null;
+            if (vanilla != null)
             {
-                return Path.Combine(worldSaveDir, "region");
+                string modern = Path.Combine(worldSaveDir, "dimensions", "minecraft", vanilla, "region");
+                string old = vanilla == "overworld" ? Path.Combine(worldSaveDir, "region") :
+                    Path.Combine(worldSaveDir, xaeroDimFolder, "region");
+                if (!BackupPaths.Safe(modern) || !BackupPaths.Safe(old)) return null;
+                if (!Directory.Exists(modern)) return old;
+                if (Directory.Exists(old) && Directory.EnumerateFiles(old, "r.*.*.mca").Any() &&
+                    Directory.EnumerateFiles(modern, "r.*.*.mca").Any())
+                    throw new IOException("新旧区域目录同时存在地形数据，请核对世界：" + vanilla);
+                return Directory.Exists(old) && Directory.EnumerateFiles(old, "r.*.*.mca").Any() ? old : modern;
             }
             if (DimFolderRegex.IsMatch(xaeroDimFolder))
             {

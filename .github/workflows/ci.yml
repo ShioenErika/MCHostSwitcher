@@ -43,4 +43,5 @@ jobs:
           files: |
             release/MCHostSwitcher-v*.zip
             release/SHA256SUMS.txt
-          generate_release_notes: true
+          body_path: ${{ hashFiles(format('docs/releases/{0}.md', github.ref_name)) != '' && format('docs/releases/{0}.md', github.ref_name) || '' }}
+          generate_release_notes: ${{ hashFiles(format('docs/releases/{0}.md', github.ref_name)) == '' }}

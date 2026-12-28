@@ -522,11 +522,11 @@ namespace MCHostSwitcher.Core
             }
             if (canonical.Length >= 15 && canonical[14] == '4')
             {
-                return "v4 正版";
+                return "UUID v4";
             }
             if (canonical.Length >= 15 && canonical[14] == '3')
             {
-                return "v3 离线";
+                return "UUID v3";
             }
             if (canonical.Length >= 15)
             {

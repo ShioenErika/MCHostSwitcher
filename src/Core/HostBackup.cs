@@ -103,6 +103,7 @@ namespace MCHostSwitcher.Core
                 Part p = !snap.HasPlayerTag ? null : new Part(tx.world, PlayerPath(snap.HostUuid), snap.OldFileHash ?? "-");
                 Part n = replace ? new Part(tx.world, PlayerPath(candidate.FileUuid), candidate.FileHash) : null;
                 HostData level = HostData.Level(l.Before);
+                if (WorldLayout.IsReferenceWorld(level,tx.world)) throw Changed(l.Path);
                 HostData source = only ? null : HostData.PlayerFile((n ?? p).Before, candidate);
                 if (p != null)
                 {
@@ -156,11 +157,88 @@ namespace MCHostSwitcher.Core
             }
         }
 
+        private string rosterHash;
+
+        internal static void ExecuteBinding(WorldHostSnapshot snap, string next, HostReplaceOptions options,
+            WorkspaceContext ctx, HostReplaceResult result)
+        {
+            lock (Gate)
+            {
+                string root = Root(snap.WorldDir, ctx);
+                CheckPath(root);
+                if (!string.IsNullOrEmpty(options.BackupRoot) && !Same(root,options.BackupRoot))
+                    throw new IOException("请选择当前世界对应的备份目录。");
+                string id = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "-" +
+                    Guid.NewGuid().ToString("N").Substring(0,12) + (next == null ? "_unbind" : "_bind");
+                var tx = new HostBackup(snap.WorldDir,Path.Combine(root,id));
+                var part = new Part(tx.world,"level.dat",snap.LevelHash);
+                var level = HostData.Level(part.Before);
+                if (level.Binding != snap.HostUuid || level.Player != null) throw Changed(part.Path);
+                part.Write = true;
+                part.After = level.WithBinding(next);
+                level.VerifyBinding(part.After,next);
+                tx.parts.Add(part);
+                tx.rosterHash = snap.RosterHash;
+                tx.metadata = string.Join("\n", new string[] {
+                    "Schema=3", "Type=" + (next == null ? "HostUnbind" : "HostBind"),
+                    "Timestamp=" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture),
+                    "RootKind=" + (string.IsNullOrEmpty(ctx.VersionRoot) ? "Standalone" : "Version"),
+                    "WorldName=" + snap.WorldName, "OperationId=" + id, "Layout=players/data",
+                    "OldHostUuid=" + snap.HostUuid, "NewHostUuid=" + next,
+                    "LevelBackupPath=" + Original + part.Name, "LevelBefore=" + snap.LevelHash,
+                    "LevelAfter=" + Hash(part.After), "RosterHash=" + snap.RosterHash,
+                    "WorldPathHash=" + PathHash(tx.world)
+                }) + "\n";
+                result.ManifestBackupDir = tx.dir;
+                tx.Commit(false, delegate { level.VerifyBinding(Read(part.Path), next); });
+                result.Success = result.Verified = true;
+                result.LevelBackupPath = Path.Combine(tx.dir,Original,part.Name);
+                result.VerificationDetail = "已核对房主引用、其余 NBT、角色文件清单及哈希。未写入玩家文件。";
+                result.Log.Add(result.VerificationDetail);
+                result.Log.Add("本次备份 " + tx.dir);
+            }
+        }
+
+        private static string PathHash(string world)
+        {
+            return Hash(Encoding.UTF8.GetBytes(Path.GetFullPath(world).TrimEnd('\\').ToUpperInvariant()));
+        }
+
+        private void CheckRoster()
+        {
+            if (rosterHash != null && rosterHash != WorldLayout.CurrentDigest(world))
+                throw new IOException("角色文件或名单已变化，无法继续。请重新核对当前世界。");
+        }
+
+        private string PrepareBindingRestore(BackupRecord r)
+        {
+            if (r.GetFirst("WorldPathHash") != PathHash(world) || r.GetFirst("Layout") != "players/data")
+                throw Changed(dir);
+            var part = new Part(world, "level.dat", null);
+            if (part.Before == null || Hash(part.Before) != r.GetFirst("LevelAfter"))
+                throw new IOException("世界已变化。请用当前世界重新交接，不能覆盖为旧世界设置。");
+            rosterHash = r.GetFirst("RosterHash");
+            CheckRoster();
+            part.After = OriginalFile(part.Name,r.GetFirst("LevelBefore"));
+            var original = HostData.Level(part.After);
+            var current = HostData.Level(part.Before);
+            if ((original.Binding ?? "") != r.GetFirst("OldHostUuid") ||
+                (current.Binding ?? "") != r.GetFirst("NewHostUuid") ||
+                (current.Binding == null) != (r.Type == BackupRecordType.HostUnbind) ||
+                original.Binding == current.Binding || !WorldLayout.IsReferenceWorld(current,world)) throw Changed(dir);
+            original.VerifyBinding(part.Before,current.Binding);
+            part.Write = true;
+            parts.Add(part);
+            return "仅还原本次操作前的 level.dat，不改玩家文件。\n" + part.Path +
+                "\n还原后的绑定：" + (original.Binding ?? "未绑定，按登录账号读取") +
+                "\n还原前将另存当前文件至 " + Path.Combine(dir,"undo");
+        }
+
         private static HostBackup PrepareRestore(BackupRecord r, out string plan)
         {
             string name = r.GetFirst("WorldName");
             WorkspaceContext ctx = r.Workspace;
-            if (!BackupPaths.Name(name) || ctx == null || r.GetFirst("Schema") != "2" || !r.IsHost ||
+            if (!BackupPaths.Name(name) || ctx == null || r.Legacy || !r.IsHost ||
                 r.GetFirst("Status") != "Complete" || r.IsRestored) throw new IOException("无法识别有效的房主备份。");
             bool standalone = string.IsNullOrEmpty(ctx.VersionRoot);
             string world = standalone ? ctx.StandaloneSavePath : Path.Combine(ctx.VersionRoot, "saves", name);
@@ -182,6 +260,12 @@ namespace MCHostSwitcher.Core
             }
             tx.CheckMetadata();
 
+            if (r.IsBinding)
+            {
+                plan = tx.PrepareBindingRestore(r);
+                return tx;
+            }
+
             bool only = r.Type == BackupRecordType.HostSyncOnly;
             bool writeP = r.GetFirst("OldHostSyncPerformed") == "1";
             string old = r.GetFirst("OldHostUuid"), next = r.GetFirst("NewHostUuid");
@@ -189,6 +273,8 @@ namespace MCHostSwitcher.Core
             byte[] originalL = tx.OriginalFile("level.dat", r.GetFirst("LevelBefore"));
             HostData level = HostData.Level(originalL);
             HostData current = HostData.Level(l.Before);
+            if (WorldLayout.IsReferenceWorld(current,world))
+                throw new IOException("新版世界不能通过旧版房主记录还原。");
             if ((level.Summary == null ? "" : level.Summary.InnerUuid) != old ||
                 (only && !writeP) || (writeP && old.Length == 0)) throw Changed(tx.dir);
             bool sameSeed = current.Seed != null && current.Seed == level.Seed;
@@ -298,7 +384,7 @@ namespace MCHostSwitcher.Core
                     string manifest = Path.Combine(d, Manifest);
                     if (!BackupPaths.Safe(manifest) || !File.Exists(manifest)) continue;
                     string[] lines = File.ReadAllLines(manifest, Encoding.UTF8);
-                    if (lines.Contains("Schema=2") && lines.Contains("WorldName=" + Path.GetFileName(world), StringComparer.OrdinalIgnoreCase) &&
+                    if ((lines.Contains("Schema=2") || lines.Contains("Schema=3")) && lines.Contains("WorldName=" + Path.GetFileName(world), StringComparer.OrdinalIgnoreCase) &&
                         !lines.Contains("Status=Complete") && !lines.Contains("Status=RolledBack") && !lines.Contains("Status=Restored"))
                         throw new IOException("此世界有未完成操作，需先检查备份记录。 " + d);
                 }
@@ -323,9 +409,13 @@ namespace MCHostSwitcher.Core
             string session = Path.Combine(world, "session.lock");
             CheckPath(session);
             using (FileStream sessionLock = File.Exists(session) ?
-                File.Open(session, FileMode.Open, FileAccess.ReadWrite, FileShare.None) : null)
+                File.Open(session, FileMode.Open, FileAccess.ReadWrite, FileShare.None) :
+                new FileStream(session,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,1,FileOptions.DeleteOnClose))
             {
                 Preflight();
+                CheckRoster();
+                foreach (var part in parts)
+                    if (Hash(Read(part.Path)) != Hash(part.Before)) throw Changed(part.Path);
                 if (!restore)
                 {
                     if (Directory.Exists(dir)) throw new IOException("备份目录已存在。");
@@ -352,6 +442,7 @@ namespace MCHostSwitcher.Core
                     foreach (Part part in parts.Where(p => p.Write))
                     {
                         Journal("intent " + part.Name);
+                        CheckRoster();
                         if (Hash(Read(part.Path)) != Hash(part.Before)) throw Changed(part.Path);
                         attempted.Add(part);
                         string parent = Path.GetDirectoryName(part.Path);
@@ -374,6 +465,7 @@ namespace MCHostSwitcher.Core
                             if (Hash(Read(path)) != Hash(part.Before)) throw Changed(path);
                         }
                     }
+                    CheckRoster();
                     if (verify != null) verify();
                     CheckMetadata();
                     Journal("verified");
