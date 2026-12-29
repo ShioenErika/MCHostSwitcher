@@ -6,9 +6,12 @@ using System.Text;
 
 namespace MCHostSwitcher.Core
 {
+    public enum RegionVerificationLevel { FullDecode, PassthroughNewerVersion }
+
     public sealed class XaeroRegionVerifyResult
     {
         public bool IsValid { get; set; }
+        public RegionVerificationLevel Level { get; internal set; }
         public string SourceLabel { get; set; }
         public string ErrorMessage { get; set; }
         public int RawVersion { get; set; }
@@ -44,7 +47,100 @@ namespace MCHostSwitcher.Core
 
     public static class XaeroRegionVerifier
     {
+        // Framework ZipArchive does not expose or verify CRC-32. Check the single
+        // central record, its local header and Java's optional data descriptor.
+        private static readonly uint[] CrcTable = BuildCrcTable();
+
+        private static uint[] BuildCrcTable()
+        {
+            uint[] table = new uint[256];
+            for (uint i = 0; i < table.Length; i++)
+            {
+                uint c = i;
+                for (int bit = 0; bit < 8; bit++)
+                    c = (c >> 1) ^ ((c & 1) != 0 ? 0xedb88320u : 0u);
+                table[i] = c;
+            }
+            return table;
+        }
+
+        private static void CheckContainer(Stream fs, ZipArchiveEntry entry, byte[] data)
+        {
+            uint crc = 0xffffffffu;
+            foreach (byte b in data) crc = CrcTable[(crc ^ b) & 255] ^ (crc >> 8);
+            crc ^= 0xffffffffu;
+            var error = new InvalidDataException("ZIP 目录、长度或 CRC-32 校验失败。");
+            using (var reader = new BinaryReader(fs, Encoding.UTF8, true))
+            {
+                long start = Math.Max(0, fs.Length - 65557);
+                fs.Position = start;
+                byte[] tail = reader.ReadBytes((int)(fs.Length - start));
+                int i = tail.Length - 22;
+                while (i >= 0 && !(BitConverter.ToUInt32(tail, i) == 0x06054b50 &&
+                    i + 22 + BitConverter.ToUInt16(tail, i + 20) == tail.Length)) i--;
+                if (i < 0 || BitConverter.ToUInt32(tail, i + 4) != 0 ||
+                    BitConverter.ToUInt32(tail, i + 8) != 0x00010001) throw error;
+                long cd = BitConverter.ToUInt32(tail, i + 16);
+                if (cd + BitConverter.ToUInt32(tail, i + 12) != start + i) throw error;
+                fs.Position = cd;
+                byte[] header = reader.ReadBytes(46);
+                if (BitConverter.ToUInt32(header, 0) != 0x02014b50 ||
+                    BitConverter.ToUInt32(header, 42) != 0 ||
+                    BitConverter.ToUInt32(header, 16) != crc ||
+                    cd + 46 + BitConverter.ToUInt16(header, 28) + BitConverter.ToUInt16(header, 30) +
+                        BitConverter.ToUInt16(header, 32) != start + i) throw error;
+                fs.Position = 0;
+                if (reader.ReadUInt32() != 0x04034b50) throw error;
+                fs.Position = 6;
+                ushort flags = reader.ReadUInt16();
+                if ((flags & 1) != 0 || flags != BitConverter.ToUInt16(header, 8) ||
+                    reader.ReadUInt16() != BitConverter.ToUInt16(header, 10)) throw error;
+                // Bit 3 permits zero placeholders in the local header.
+                if ((flags & 8) != 0)
+                {
+                    fs.Position = 14;
+                    uint localCrc = reader.ReadUInt32();
+                    if (localCrc != 0 && localCrc != crc) throw error;
+                }
+                fs.Position = 26;
+                int nameLength = reader.ReadUInt16(), extra = reader.ReadUInt16();
+                if (Encoding.ASCII.GetString(reader.ReadBytes(nameLength)) != "region.xaero") throw error;
+                long end = fs.Position + extra + entry.CompressedLength;
+                if ((flags & 8) == 0)
+                {
+                    if (end != cd) throw error;
+                    fs.Position = 14;
+                }
+                else
+                {
+                    fs.Position = end;
+                    if (cd - end == 16 && reader.ReadUInt32() != 0x08074b50) throw error;
+                    if (cd - fs.Position != 12) throw error;
+                }
+                if (reader.ReadUInt32() != crc || reader.ReadUInt32() != entry.CompressedLength ||
+                    reader.ReadUInt32() != data.Length) throw error;
+            }
+        }
+
+        public static XaeroRegionVerifyResult VerifyNative(string path)
+        {
+            if (!string.Equals(Path.GetExtension(path), ".xaero", StringComparison.OrdinalIgnoreCase))
+                return VerifyZip(path, true);
+            try
+            {
+                using (var input = File.OpenRead(path))
+                using (var reader = new BinaryReader(input))
+                    return VerifyBytes(reader.ReadBytes(checked((int)input.Length)), path);
+            }
+            catch (Exception e) { return new XaeroRegionVerifyResult { SourceLabel = path, ErrorMessage = e.Message }; }
+        }
+
         public static XaeroRegionVerifyResult VerifyZip(string zipPath)
+        {
+            return VerifyZip(zipPath, false);
+        }
+
+        private static XaeroRegionVerifyResult VerifyZip(string zipPath, bool native)
         {
             XaeroRegionVerifyResult result = new XaeroRegionVerifyResult();
             result.SourceLabel = zipPath;
@@ -56,7 +152,7 @@ namespace MCHostSwitcher.Core
 
             try
             {
-                using (FileStream fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (FileStream fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read))
                 using (ZipArchive zip = new ZipArchive(fs, ZipArchiveMode.Read))
                 {
                     if (zip.Entries.Count != 1)
@@ -70,12 +166,23 @@ namespace MCHostSwitcher.Core
                         result.ErrorMessage = "ZIP 中缺少 region.xaero 条目。";
                         return result;
                     }
+                    byte[] bytes;
                     using (Stream es = entry.Open())
-                    using (MemoryStream ms = new MemoryStream())
+                    using (var output = new MemoryStream())
                     {
-                        es.CopyTo(ms);
-                        return VerifyBytes(ms.ToArray(), zipPath);
+                        // Never preallocate from the untrusted central-directory length.
+                        var buffer = new byte[32768];
+                        int n;
+                        while ((n = es.Read(buffer, 0, buffer.Length)) != 0)
+                        {
+                            if (output.Length + n > entry.Length) throw new InvalidDataException("ZIP 解压长度超限。");
+                            output.Write(buffer, 0, n);
+                        }
+                        if (output.Length != entry.Length) throw new InvalidDataException("ZIP 解压长度不符。");
+                        bytes = output.ToArray();
                     }
+                    CheckContainer(fs, entry, bytes);
+                    return VerifyBytes(bytes, zipPath, native);
                 }
             }
             catch (Exception ex)
@@ -87,11 +194,16 @@ namespace MCHostSwitcher.Core
 
         public static XaeroRegionVerifyResult VerifyBytes(byte[] raw, string label)
         {
+            return VerifyBytes(raw, label, false);
+        }
+
+        private static XaeroRegionVerifyResult VerifyBytes(byte[] raw, string label, bool native)
+        {
             XaeroRegionVerifyResult result = new XaeroRegionVerifyResult();
             result.SourceLabel = label ?? "memory";
-            if (raw == null || raw.Length < 5)
+            if (raw == null || raw.Length <= 5)
             {
-                result.ErrorMessage = "region.xaero 数据过短（< 5 字节）。";
+                result.ErrorMessage = "region.xaero 缺少文件头或有效载荷。";
                 return result;
             }
             result.RawByteLength = raw.Length;
@@ -113,7 +225,15 @@ namespace MCHostSwitcher.Core
                 result.MajorVersion = major;
                 result.MinorVersion = minor;
 
-                if (ver <= 0 || major > 6 || minor > 8 || (major == 0 && minor == 0))
+                if (native && ver > 0 && (major > 8 || minor > 8))
+                {
+                    result.Level = RegionVerificationLevel.PassthroughNewerVersion;
+                    result.BytesConsumed = pos;
+                    result.IsValid = true;
+                    return result;
+                }
+
+                if (ver <= 0 || major > 8 || minor > 8 || (major == 0 && minor == 0))
                 {
                     result.ErrorMessage = "不支持的 region.xaero 版本：" + ver + " (" + major + "." + minor + ")";
                     return result;
@@ -177,7 +297,7 @@ namespace MCHostSwitcher.Core
                                         }
                                         else if ((p & 2097152) != 0)
                                         {
-                                            string blockName = ReadAndValidateBlockNbt(raw, ref pos);
+                                            string blockName = ReadAndValidateBlockNbt(raw, ref pos, major);
                                             blockPalette.Add(blockName);
                                             if (result.SampleBlocks.Count < 16)
                                             {
@@ -234,7 +354,7 @@ namespace MCHostSwitcher.Core
                                                 }
                                                 else if ((op & 1024) != 0)
                                                 {
-                                                    string ovName = ReadAndValidateBlockNbt(raw, ref pos);
+                                                    string ovName = ReadAndValidateBlockNbt(raw, ref pos, major);
                                                     blockPalette.Add(ovName);
                                                 }
                                                 else
@@ -354,7 +474,7 @@ namespace MCHostSwitcher.Core
             }
         }
 
-        private static string ReadAndValidateBlockNbt(byte[] raw, ref int pos)
+        private static string ReadAndValidateBlockNbt(byte[] raw, ref int pos, int major)
         {
             byte rootType = ReadByte(raw, ref pos);
             if (rootType != NbtReader.TagCompound)
@@ -371,10 +491,26 @@ namespace MCHostSwitcher.Core
             int compoundStart = pos;
             int compoundEnd = NbtReader.Skip(raw, compoundStart, NbtReader.TagCompound);
             List<NbtTag> fields = NbtReader.Children(raw, compoundStart);
-            NbtTag nameTag = NbtReader.Find(fields, "Name");
+            if (NbtReader.Find(fields, string.Empty) != null)
+            {
+                throw new InvalidDataException("方块 NBT 包含未规范化的异构包装键 @ offset " + compoundStart);
+            }
+            string key = major >= 8 ? "id" : "Name";
+            NbtTag nameTag = NbtReader.Find(fields, key);
             if (nameTag == null || nameTag.Type != NbtReader.TagString)
             {
-                throw new InvalidDataException("方块 NBT 缺少 Name 字符串标签 @ offset " + compoundStart);
+                throw new InvalidDataException("方块 NBT 缺少 " + key + " 字符串标签 @ offset " + compoundStart);
+            }
+            string wrongPropsKey = major >= 8 ? "Properties" : "properties";
+            if (NbtReader.Find(fields, wrongPropsKey) != null)
+            {
+                throw new InvalidDataException("方块 NBT 属性键与版本不匹配：" + wrongPropsKey + " @ offset " + compoundStart);
+            }
+            string propsKey = major >= 8 ? "properties" : "Properties";
+            NbtTag propsTag = NbtReader.Find(fields, propsKey);
+            if (propsTag != null && propsTag.Type != NbtReader.TagCompound)
+            {
+                throw new InvalidDataException("方块 NBT 属性标签类型异常：" + propsKey + " @ offset " + compoundStart);
             }
             string blockName = NbtReader.ReadString(raw, nameTag.Start);
             pos = compoundEnd;

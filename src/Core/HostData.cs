@@ -11,8 +11,12 @@ namespace MCHostSwitcher.Core
     {
         private readonly byte[] bytes;
         private readonly bool compressed;
+        private readonly bool isWorld;
         private readonly int end;
         private int start, stop;
+        private readonly int uuidPayloadStart = -1;
+        private readonly int uuidMostStart = -1;
+        private readonly int uuidLeastStart = -1;
         private static readonly byte[] Header = { NbtReader.TagCompound, 0, 6, 80, 108, 97, 121, 101, 114 };
         internal byte[] Player;
         internal PlayerNbtSummary Summary;
@@ -26,6 +30,7 @@ namespace MCHostSwitcher.Core
         private HostData(byte[] raw, bool world, PlayerRecord file)
         {
             if (raw == null || raw.Length < 3) throw new IOException("文件缺失或过短。");
+            isWorld = world;
             compressed = raw[0] == 31 && raw[1] == 139;
             bytes = compressed ? Inflate(raw) : raw;
             int root = NbtReader.RootPayloadStart(bytes);
@@ -102,6 +107,26 @@ namespace MCHostSwitcher.Core
             if (string.IsNullOrEmpty(Summary.InnerUuid) || Summary.InnerUuid == Guid.Empty.ToString() ||
                 tags.Count(t => t.Name == "UUID" || t.Name == "UUIDMost" || t.Name == "UUIDLeast") != (Summary.IsLegacyUuid ? 2 : 1))
                 throw new IOException(problem + "缺少唯一、有效的角色 UUID。");
+            if (!world)
+            {
+                if (!Summary.IsLegacyUuid)
+                {
+                    NbtTag uTag = NbtReader.Find(tags, "UUID");
+                    if (uTag == null || uTag.Type != NbtReader.TagIntArray || uTag.End - uTag.Start != 20)
+                        throw new IOException(problem + "UUID 整数数组格式异常。");
+                    uuidPayloadStart = uTag.Start + 4;
+                }
+                else
+                {
+                    NbtTag mTag = NbtReader.Find(tags, "UUIDMost");
+                    NbtTag lTag = NbtReader.Find(tags, "UUIDLeast");
+                    if (mTag == null || mTag.Type != NbtReader.TagLong || mTag.End - mTag.Start != 8 ||
+                        lTag == null || lTag.Type != NbtReader.TagLong || lTag.End - lTag.Start != 8)
+                        throw new IOException(problem + "旧版 UUIDMost/UUIDLeast 格式异常。");
+                    uuidMostStart = mTag.Start;
+                    uuidLeastStart = lTag.Start;
+                }
+            }
             NbtTag inv = NbtReader.Find(tags, "Inventory");
             if ((!Summary.HasXpLevel && !Summary.HasInventory && !Summary.HasPos) ||
                 (inv != null && (!Summary.HasInventory || (Summary.InventoryCount > 0 && bytes[inv.Start] != NbtReader.TagCompound))) ||
@@ -136,6 +161,53 @@ namespace MCHostSwitcher.Core
         internal byte[] ToPlayerFile()
         {
             return NbtReader.GzipBytes(NbtReader.Concat(new byte[] { NbtReader.TagCompound, 0, 0 }, Player));
+        }
+
+        private byte[] BuildRewrittenPlayerBytes(string targetUuid)
+        {
+            if (isWorld) throw new IOException("只能改写玩家 .dat 文件的内部 UUID。");
+            string canonical;
+            if (!NbtReader.TryNormalizeUuid(targetUuid, out canonical) || canonical == Guid.Empty.ToString())
+                throw new IOException("目标 UUID 无效。");
+            byte[] uuidBytes = NbtReader.UuidToBigEndianBytes(canonical);
+            byte[] changed = new byte[bytes.Length];
+            Buffer.BlockCopy(bytes, 0, changed, 0, bytes.Length);
+            if (!Summary.IsLegacyUuid)
+            {
+                if (uuidPayloadStart < 0 || uuidPayloadStart + 16 > changed.Length)
+                    throw new IOException("玩家文件缺少有效的整数数组 UUID 位置。");
+                Buffer.BlockCopy(uuidBytes, 0, changed, uuidPayloadStart, 16);
+            }
+            else
+            {
+                if (uuidMostStart < 0 || uuidLeastStart < 0 ||
+                    uuidMostStart + 8 > changed.Length || uuidLeastStart + 8 > changed.Length)
+                    throw new IOException("玩家文件缺少有效的旧版 UUIDMost/UUIDLeast 位置。");
+                Buffer.BlockCopy(uuidBytes, 0, changed, uuidMostStart, 8);
+                Buffer.BlockCopy(uuidBytes, 8, changed, uuidLeastStart, 8);
+            }
+            return changed;
+        }
+
+        internal byte[] WithPlayerUuid(string targetUuid)
+        {
+            byte[] changed = BuildRewrittenPlayerBytes(targetUuid);
+            return compressed ? NbtReader.GzipBytes(changed) : changed;
+        }
+
+        internal void VerifyPlayerUuidRewrite(byte[] raw, string targetUuid)
+        {
+            string canonical;
+            if (!NbtReader.TryNormalizeUuid(targetUuid, out canonical) || canonical == Guid.Empty.ToString())
+                throw new IOException("目标 UUID 无效。");
+            HostData actual = PlayerFile(raw, null);
+            byte[] expected = BuildRewrittenPlayerBytes(canonical);
+            if (actual.compressed != compressed || actual.Summary == null ||
+                !string.Equals(actual.Summary.InnerUuid, canonical, StringComparison.Ordinal) ||
+                actual.Summary.IsLegacyUuid != Summary.IsLegacyUuid ||
+                actual.end != end ||
+                !NbtReader.RegionEquals(expected, 0, expected.Length, actual.bytes, 0, actual.bytes.Length))
+                throw new IOException("改写后的玩家文件内部 UUID、其余 NBT 字段、压缩格式或尾部校验失败。");
         }
 
         internal byte[] WithPlayer(HostData source)

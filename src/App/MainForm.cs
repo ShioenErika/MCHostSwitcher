@@ -108,7 +108,7 @@ namespace MCHostSwitcher
         {
             SuspendLayout();
 
-            Text = "MC 联机换房主工具箱 v1.1.0";
+            Text = "MC 联机换房主工具箱 v1.2.0";
             try
             {
                 loadedAppIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
@@ -189,7 +189,7 @@ namespace MCHostSwitcher
             titleFlow.Controls.Add(appTitleLabel);
 
             versionPill = new StatusPill();
-            versionPill.Text = "v1.1.0";
+            versionPill.Text = "v1.2.0";
             versionPill.Variant = PillVariant.Neutral;
             versionPill.FitToText(42, 8, 22);
             versionPill.Margin = ThemeManager.SPad(0, 0, 8, 0);
@@ -497,6 +497,7 @@ namespace MCHostSwitcher
 
         private void ApplyTheme(ThemePalette palette)
         {
+            ThemeManager.ApplyTitleBarTheme(this);
             BackColor = palette.CanvasBg;
             ForeColor = palette.TextPrimary;
 
@@ -518,9 +519,10 @@ namespace MCHostSwitcher
             themeToggleBtn.Text = palette.IsDark ? "浅色" : "深色";
             themeToggleBtn.ApplyTheme(palette);
 
+            pathSlot.CustomFillOverride = palette.InputBg;
+            pathSlot.CustomBorderOverride = palette.InputBorder;
             pathSlot.ApplyTheme(palette);
-            Color slotFill = pathSlot.GetEffectiveFillColor(palette);
-            pathTextBox.BackColor = slotFill;
+            pathTextBox.BackColor = palette.InputBg;
             pathTextBox.ForeColor = palette.TextSecondary;
             openFolderBtn.ApplyTheme(palette);
             browseBtn.ApplyTheme(palette);
@@ -559,7 +561,7 @@ namespace MCHostSwitcher
 
         private void UpdateHeaderWorkspaceDisplay()
         {
-            modePill.Text = workspace.ModeLabel;
+            modePill.Text = workspace.ModeLabel + (workspace.HasXaero ? " · " + workspace.LayoutLabel : "");
             if (workspace.Mode == WorkspaceMode.NotFound)
             {
                 modePill.Variant = PillVariant.Warning;
@@ -569,7 +571,8 @@ namespace MCHostSwitcher
             }
             else
             {
-                modePill.Variant = PillVariant.Success;
+                modePill.Variant = workspace.Layout != null && workspace.Layout.Kind == XaeroLayoutKind.MixedConflict
+                    ? PillVariant.Warning : PillVariant.Success;
                 pathTextBox.Text = workspace.DisplayRoot;
                 tip.SetToolTip(pathTextBox, workspace.DisplayRoot);
                 openFolderBtn.Enabled = Directory.Exists(workspace.DisplayRoot);
@@ -688,7 +691,7 @@ namespace MCHostSwitcher
         {
             using (FolderBrowserDialog dlg = new FolderBrowserDialog())
             {
-                dlg.Description = "选择 MC 版本根目录（如 .minecraft\\versions\\<整合包名>\\）、saves\\<世界>\\ 或 xaero\\ 文件夹";
+                dlg.Description = "选择 MC 版本根目录（如 .minecraft\\versions\\<整合包名>\\）、saves\\<世界>\\ 或 Xaero 地图目录（含经典双根）";
                 if (!string.IsNullOrEmpty(workspace.DisplayRoot) && Directory.Exists(workspace.DisplayRoot))
                 {
                     dlg.SelectedPath = workspace.DisplayRoot;
@@ -748,6 +751,7 @@ namespace MCHostSwitcher
                 picker.ForeColor = p.TextPrimary;
                 picker.Font = ThemeManager.BodyFont;
                 picker.Padding = ThemeManager.SPad(16);
+                ThemeManager.ApplyTitleBarTheme(picker);
 
                 TableLayoutPanel grid = new TableLayoutPanel();
                 grid.Dock = DockStyle.Fill;
@@ -765,6 +769,14 @@ namespace MCHostSwitcher
                 hint.ForeColor = p.TextSecondary;
                 grid.Controls.Add(hint, 0, 0);
 
+                RoundedCardPanel listWrap = new RoundedCardPanel();
+                listWrap.Dock = DockStyle.Fill;
+                listWrap.Radius = 8;
+                listWrap.Padding = ThemeManager.SPad(6, 4, 6, 4);
+                listWrap.CustomFillOverride = p.InputBg;
+                listWrap.CustomBorderOverride = p.InputBorder;
+                listWrap.ApplyTheme(p);
+
                 ListBox list = new ListBox();
                 list.Dock = DockStyle.Fill;
                 list.Font = ThemeManager.MonoFont;
@@ -772,10 +784,11 @@ namespace MCHostSwitcher
                 list.ForeColor = p.TextPrimary;
                 list.ItemHeight = Math.Max(ThemeManager.S(24), ThemeManager.MonoFont.Height + ThemeManager.S(6));
                 list.HorizontalScrollbar = true;
-                list.BorderStyle = BorderStyle.FixedSingle;
+                list.BorderStyle = BorderStyle.None;
                 foreach (string path in found) list.Items.Add(path);
                 if (list.Items.Count > 0) list.SelectedIndex = 0;
-                grid.Controls.Add(list, 0, 1);
+                listWrap.Controls.Add(list);
+                grid.Controls.Add(listWrap, 0, 1);
 
                 Panel btnRow = new Panel();
                 btnRow.Dock = DockStyle.Top;
@@ -844,12 +857,18 @@ namespace MCHostSwitcher
             toastBanner.ShowToast(this, message, variant);
         }
 
+        private static bool CanDropWorkspace(string[] paths)
+        {
+            return paths != null && paths.Length == 1 && (Directory.Exists(paths[0]) ||
+                (File.Exists(paths[0]) && string.Equals(Path.GetFileName(paths[0]), "xaerowaypoints.txt", StringComparison.OrdinalIgnoreCase)));
+        }
+
         private void MainFormDragEnter(object sender, DragEventArgs e)
         {
             if (e.Data.GetDataPresent(DataFormats.FileDrop))
             {
                 string[] paths = (string[])e.Data.GetData(DataFormats.FileDrop);
-                if (paths != null && paths.Length == 1 && Directory.Exists(paths[0]))
+                if (CanDropWorkspace(paths))
                 {
                     e.Effect = DragDropEffects.Link;
                     dragOverlay.Visible = true;
@@ -869,7 +888,7 @@ namespace MCHostSwitcher
         {
             dragOverlay.Visible = false;
             string[] paths = (string[])e.Data.GetData(DataFormats.FileDrop);
-            if (paths != null && paths.Length == 1 && Directory.Exists(paths[0]))
+            if (CanDropWorkspace(paths))
             {
                 var resolved = WorkspaceLocator.Resolve(paths[0]);
                 if (resolved.Mode == WorkspaceMode.NotFound)
@@ -880,7 +899,8 @@ namespace MCHostSwitcher
                 workspace = resolved;
                 wizardView.ResetStepStatuses();
                 ReloadWorkspaceAsync();
-                ShowToast("已拖入目录：" + Path.GetFileName(workspace.DisplayRoot), PillVariant.Success);
+                if (workspace.XaeroNotice != null) ShowToast(workspace.XaeroNotice, PillVariant.Warning);
+                else ShowToast("已拖入目录：" + Path.GetFileName(workspace.DisplayRoot), PillVariant.Success);
             }
         }
 

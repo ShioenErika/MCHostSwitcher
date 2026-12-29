@@ -88,8 +88,10 @@ internal static class UnifiedTests
     private static void TestFormatXaeroServerSuffix()
     {
         AssertEqual("192.0.2.10", XaeroTemplateScanner.FormatXaeroServerSuffix("192.0.2.10:25565"), "ipv4 with port");
-        AssertEqual("play.example.com", XaeroTemplateScanner.FormatXaeroServerSuffix("play.example.com."), "trailing dot");
-        AssertEqual("2001\u00A7db8\u00A7\u00A71", XaeroTemplateScanner.FormatXaeroServerSuffix("[2001:db8::1]:25565"), "ipv6 with brackets and port");
+        AssertEqual("play.example.com", XaeroTemplateScanner.FormatXaeroServerSuffix("play.example.com."), "trailing dot stripped");
+        AssertEqual("2001.db8..1", XaeroTemplateScanner.FormatXaeroServerSuffix("[2001:db8::1]:25565"), "ipv6 v5 brackets stripped and colons to dots");
+        AssertEqual("2001.db8,,", XaeroTemplateScanner.FormatXaeroServerSuffix("[2001:db8::]:25565"), "ipv6 v5 trailing :: dots to commas");
+        AssertEqual("2001\u00A7db8\u00A7\u00A71", XaeroTemplateScanner.FormatXaeroServerSuffix("2001\u00A7db8\u00A7\u00A71"), "pasted legacy section-sign suffix preserved");
         AssertEqual("mc.local", XaeroTemplateScanner.FormatXaeroServerSuffix(" mc.local:25575 "), "trimmed host:port");
     }
 
@@ -506,7 +508,7 @@ internal static class UnifiedTests
         PlayerNbtSummary summary = NbtReader.TryExtractPlayerSummary(nbt, tags);
         AssertTrue(summary.IsLegacyUuid, "should flag legacy UUID");
         AssertEqual(g.ToString().ToLowerInvariant(), summary.InnerUuid, "legacy UUID parsed");
-        AssertEqual("UUID v4", summary.UuidVersionLabel, "v4 label");
+        AssertEqual("正版/随机 (v4)", summary.UuidVersionLabel, "v4 label");
         AssertEqual("35", summary.XpLevel.ToString(), "XpLevel");
         AssertEqual("minecraft:the_nether (-1)", summary.Dimension, "int dimension -1");
         AssertTrue(summary.HasPos && Math.Abs(summary.PosX - 100.5) < 0.01, "Pos parsed");
@@ -890,11 +892,11 @@ internal static class UnifiedTests
             AssertEqual("192.0.2.10", v1.NormalizedServerSuffix, "port stripped");
             AssertEqual("Multiplayer_192.0.2.10", v1.TargetSaveName, "normalized target folder");
 
-            // 2. IPv6 with brackets and port
+            // 2. IPv6 with brackets and port (Xaero v5: strip brackets, colons -> dots)
             opts.ServerAddress = "[2001:db8::1]:25565";
             ValidationResult v2 = svc.Validate(opts);
             AssertTrue(!v2.HasErrors, "IPv6:port should pass: " + string.Join(" | ", v2.Errors.ToArray()));
-            AssertEqual("Multiplayer_2001\u00A7db8\u00A7\u00A71", v2.TargetSaveName, "IPv6 colons turned into section sign");
+            AssertEqual("Multiplayer_2001.db8..1", v2.TargetSaveName, "IPv6 v5 folder suffix");
 
             // 3. Trailing dot + manual ID mismatch warning (still allowed)
             opts.ServerAddress = "play.example.com.";
@@ -1196,7 +1198,7 @@ internal static class UnifiedTests
             };
             ConversionResult r2 = svc.Execute(copyDiffOpts, null);
             AssertTrue(r2.Success, "G2G changed-ID copy ok: " + string.Join(" | ", r2.Log.ToArray()));
-            string diffTarget = "Multiplayer_2001\u00A7db8\u00A7\u00A75";
+            string diffTarget = "Multiplayer_2001.db8..5";
             AssertTrue(Directory.Exists(Path.Combine(root, "world-map", diffTarget, "null", "mw$-200")), "mw$-200 created");
             AssertTrue(File.Exists(Path.Combine(root, "minimap", diffTarget, "dim%0", "mw$-200_1.txt")), "wp renamed to -200");
             string diffWmCfg = File.ReadAllText(Path.Combine(root, "world-map", diffTarget, "server_config.txt"));
@@ -2223,7 +2225,10 @@ internal static class UnifiedTests
     private static void CreateGuestWmDim(string wmSave, string dim, string worldId)
     {
         string d = Path.Combine(wmSave, dim);
-        CreateFile(Path.Combine(d, "mw$" + worldId, "0_0.zip"), "zip");
+        var region = new ScannedRegion(0,0,false);
+        region.Tiles[0,0] = new ScannedTile(0,0);
+        region.LoadedTileCount = 1;
+        XaeroRegionWriter.WriteRegionZip(region, Path.Combine(d, "mw$" + worldId, "0_0.zip"));
         CreateFile(Path.Combine(d, "mw$" + worldId, "cache", "0.xwmc"), "cache");
         CreateFile(Path.Combine(d, "dimension_config.txt"),
             "MWName:mw$" + worldId + ":Map 1\r\ndimensionTypeId:minecraft:overworld\r\n");

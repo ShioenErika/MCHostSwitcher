@@ -20,6 +20,9 @@ namespace MCHostSwitcher.Core
         public string SavesRoot { get; set; }
         public string StandaloneSavePath { get; set; }
         public string XaeroRoot { get; set; }
+        public XaeroLayout Layout { get; set; }
+        public string XaeroNotice { get; set; }
+        public string LayoutLabel { get { return Layout == null ? (HasXaero ? "统一目录" : "无地图") : Layout.Label; } }
         public string UserCachePath { get; set; }
         public string UsernameCachePath { get; set; }
         public string ServersDatPath { get; set; }
@@ -82,6 +85,21 @@ namespace MCHostSwitcher.Core
 
             string normalized = TrimDir(Path.GetFullPath(startDir.Trim()));
             ctx.InputPath = normalized;
+            if (File.Exists(normalized) && string.Equals(Path.GetFileName(normalized), "xaerowaypoints.txt", StringComparison.OrdinalIgnoreCase))
+                normalized = GetParentDir(normalized);
+            string container = GetParentDir(normalized);
+            string parentName = Path.GetFileName(container);
+            if (string.Equals(parentName, "config", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(Path.GetFileName(normalized), "xaero", StringComparison.OrdinalIgnoreCase))
+                normalized = GetParentDir(container);
+            else if ((string.Equals(parentName, "mods", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(parentName, "config", StringComparison.OrdinalIgnoreCase)) &&
+                string.Equals(Path.GetFileName(normalized), "XaeroWorldMap", StringComparison.OrdinalIgnoreCase))
+                normalized = GetParentDir(container);
+            else if ((string.Equals(Path.GetFileName(normalized), "mods", StringComparison.OrdinalIgnoreCase) ||
+                      string.Equals(Path.GetFileName(normalized), "config", StringComparison.OrdinalIgnoreCase)) &&
+                     container != null && XaeroLayout.Ancient(container))
+                normalized = container;
             if (!Directory.Exists(normalized))
             {
                 return ctx;
@@ -151,6 +169,7 @@ namespace MCHostSwitcher.Core
                 }
                 ctx.Mode = WorkspaceMode.XaeroOnly;
                 ctx.XaeroRoot = normalized;
+                ctx.Layout = new XaeroLayout(normalized, XaeroLayoutKind.UnifiedModern);
                 return ctx;
             }
 
@@ -266,11 +285,10 @@ namespace MCHostSwitcher.Core
                 ctx.SavesRoot = saves;
             }
 
-            string xaero = Path.Combine(versionRoot, "xaero");
-            if (Directory.Exists(xaero))
-            {
-                ctx.XaeroRoot = xaero;
-            }
+            ctx.Layout = XaeroLayout.Detect(versionRoot);
+            if (ctx.Layout != null) ctx.XaeroRoot = ctx.Layout.Root;
+            if (XaeroLayout.Ancient(versionRoot))
+                ctx.XaeroNotice = "发现极老版 Xaero 数据（仅只读提示），请先在游戏内升级或手动整理。";
 
             string uc = Path.Combine(versionRoot, "usercache.json");
             if (File.Exists(uc))
@@ -339,9 +357,11 @@ namespace MCHostSwitcher.Core
             {
                 return false;
             }
+            if (string.Equals(Path.GetFileName(dir), "mods", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(Path.GetFileName(dir), "config", StringComparison.OrdinalIgnoreCase)) return false;
             string saves = Path.Combine(dir, "saves");
             string xaero = Path.Combine(dir, "xaero");
-            if (Directory.Exists(saves) || Directory.Exists(xaero))
+            if (Directory.Exists(saves) || Directory.Exists(xaero) || XaeroLayout.HasSplit(dir) || XaeroLayout.Ancient(dir))
             {
                 return true;
             }

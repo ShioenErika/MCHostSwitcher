@@ -14,7 +14,7 @@ namespace MCHostSwitcher.Core
         {
             internal string Name, Path;
             internal byte[] Before, After;
-            internal bool Write, CreatedParent, Reference;
+            internal bool Write, CreatedParent, Reference, Deferred;
             internal Part(string world, string name, string expected)
             {
                 Name = name;
@@ -199,6 +199,203 @@ namespace MCHostSwitcher.Core
             }
         }
 
+        internal static void ExecutePlayerMigration(
+            WorldHostSnapshot snap,
+            PlayerRecord source,
+            PlayerRecord existingTarget,
+            string targetUuid,
+            PlayerMigrateOptions options,
+            WorkspaceContext ctx,
+            PlayerMigrateResult result)
+        {
+            lock (Gate)
+            {
+                string root = Root(snap.WorldDir, ctx);
+                CheckPath(root);
+                if (!string.IsNullOrEmpty(options.BackupRoot) && !Same(root, options.BackupRoot))
+                    throw new IOException("备份只能保存在当前目录对应的工具备份区。 " + root);
+
+                string srcUuid = source.FileUuid.ToLowerInvariant();
+                string dstUuid = targetUuid.ToLowerInvariant();
+                if (string.Equals(srcUuid, dstUuid, StringComparison.Ordinal))
+                    throw new IOException("源玩家与目标 UUID 相同，无需转换。");
+
+                string id = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "-" +
+                    Guid.NewGuid().ToString("N").Substring(0, 12) + "_player-migrate";
+                HostBackup tx = new HostBackup(snap.WorldDir, Path.Combine(root, id));
+
+                Part levelPart = new Part(tx.world, "level.dat", snap.LevelHash);
+                levelPart.Reference = true;
+                HostData level = HostData.Level(levelPart.Before);
+                bool isModern = WorldLayout.IsReferenceWorld(level, tx.world);
+                if (isModern != snap.IsModern) throw Changed(levelPart.Path);
+
+                bool removeSource = options.RemoveSourceFiles;
+                if (removeSource)
+                {
+                    if (!isModern && level.Player != null &&
+                        string.Equals(level.Summary.InnerUuid, srcUuid, StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("源角色是当前 level.dat 绑定的房主，禁止在迁移后直接移除源文件。");
+                    if (isModern && !string.IsNullOrEmpty(level.Binding) &&
+                        string.Equals(level.Binding, srcUuid, StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("源角色是当前 singleplayer_uuid 绑定的房主，禁止在迁移后直接移除源文件。");
+                }
+
+                string srcDatRel = WorldLayout.PlayerDataRelative(isModern, srcUuid);
+                string srcAdvRel = WorldLayout.AdvancementsRelative(isModern, srcUuid);
+                string srcStatRel = WorldLayout.StatsRelative(isModern, srcUuid);
+                string dstDatRel = WorldLayout.PlayerDataRelative(isModern, dstUuid);
+                string dstAdvRel = WorldLayout.AdvancementsRelative(isModern, dstUuid);
+                string dstStatRel = WorldLayout.StatsRelative(isModern, dstUuid);
+
+                string dstAdvHash = existingTarget != null ? existingTarget.AdvancementsHash : snap.OrphanAdvancementsHash(dstUuid);
+                string dstStatHash = existingTarget != null ? existingTarget.StatsHash : snap.OrphanStatsHash(dstUuid);
+                if (dstAdvHash == null || dstStatHash == null || source.AdvancementsHash == null || source.StatsHash == null)
+                    throw new IOException("无法核验玩家进度或统计文件，请检查文件权限并刷新预览。");
+                Part srcDat = new Part(tx.world, srcDatRel, source.FileHash);
+                Part srcAdv = new Part(tx.world, srcAdvRel, source.AdvancementsHash);
+                Part srcStat = new Part(tx.world, srcStatRel, source.StatsHash);
+                Part dstDat = new Part(tx.world, dstDatRel, existingTarget != null ? existingTarget.FileHash : "-");
+                Part dstAdv = new Part(tx.world, dstAdvRel, dstAdvHash);
+                Part dstStat = new Part(tx.world, dstStatRel, dstStatHash);
+
+                HostData srcData = HostData.PlayerFile(srcDat.Before, null);
+                if (!string.Equals(srcData.Summary.InnerUuid, srcUuid, StringComparison.Ordinal))
+                    throw Changed(srcDat.Path);
+                if (isModern && srcData.Summary.IsLegacyUuid)
+                    throw new IOException("新版角色缺少整数数组 UUID，无法迁移。");
+
+                byte[] rewrittenDat = srcData.WithPlayerUuid(dstUuid);
+                srcData.VerifyPlayerUuidRewrite(rewrittenDat, dstUuid);
+
+                dstDat.Write = true;
+                dstDat.After = rewrittenDat;
+
+                bool advSynced = false;
+                bool advCleared = false;
+                if (srcAdv.Before != null)
+                {
+                    dstAdv.Write = true;
+                    dstAdv.After = srcAdv.Before;
+                    advSynced = true;
+                }
+                else if (dstAdv.Before != null)
+                {
+                    dstAdv.Write = true;
+                    dstAdv.After = null;
+                    advCleared = true;
+                }
+
+                bool statSynced = false;
+                bool statCleared = false;
+                if (srcStat.Before != null)
+                {
+                    dstStat.Write = true;
+                    dstStat.After = srcStat.Before;
+                    statSynced = true;
+                }
+                else if (dstStat.Before != null)
+                {
+                    dstStat.Write = true;
+                    dstStat.After = null;
+                    statCleared = true;
+                }
+
+                if (removeSource)
+                {
+                    srcDat.Write = true;
+                    srcDat.After = null;
+                    srcDat.Deferred = true;
+                    if (srcAdv.Before != null)
+                    {
+                        srcAdv.Write = true;
+                        srcAdv.After = null;
+                        srcAdv.Deferred = true;
+                    }
+                    if (srcStat.Before != null)
+                    {
+                        srcStat.Write = true;
+                        srcStat.After = null;
+                        srcStat.Deferred = true;
+                    }
+                }
+
+                tx.parts.Add(dstDat);
+                tx.parts.Add(dstAdv);
+                tx.parts.Add(dstStat);
+                tx.parts.Add(srcDat);
+                tx.parts.Add(srcAdv);
+                tx.parts.Add(srcStat);
+                tx.parts.Add(levelPart);
+
+                string dstName = existingTarget != null ? existingTarget.PlayerName : string.Empty;
+                tx.metadata = string.Join("\n", new string[] {
+                    "Schema=4",
+                    "Type=PlayerMigrate",
+                    "Timestamp=" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture),
+                    "RootKind=" + (string.IsNullOrEmpty(ctx.VersionRoot) ? "Standalone" : "Version"),
+                    "WorldName=" + snap.WorldName,
+                    "OperationId=" + id,
+                    "Layout=" + (isModern ? "players/data" : "playerdata"),
+                    "WorldPathHash=" + PathHash(tx.world),
+                    "SourceUuid=" + srcUuid,
+                    "TargetUuid=" + dstUuid,
+                    "SourceName=" + SafeMeta(source.PlayerName),
+                    "TargetName=" + SafeMeta(dstName),
+                    "RemoveSource=" + (removeSource ? "1" : "0"),
+                    "TargetExisted=" + (dstDat.Before != null ? "1" : "0"),
+                    "SrcDatPath=" + srcDat.Name,
+                    "SrcDatBefore=" + Hash(srcDat.Before),
+                    "SrcDatAfter=" + Hash(srcDat.After),
+                    "SrcAdvPath=" + srcAdv.Name,
+                    "SrcAdvBefore=" + Hash(srcAdv.Before),
+                    "SrcAdvAfter=" + Hash(srcAdv.After),
+                    "SrcStatPath=" + srcStat.Name,
+                    "SrcStatBefore=" + Hash(srcStat.Before),
+                    "SrcStatAfter=" + Hash(srcStat.After),
+                    "DstDatPath=" + dstDat.Name,
+                    "DstDatBefore=" + Hash(dstDat.Before),
+                    "DstDatAfter=" + Hash(dstDat.After),
+                    "DstAdvPath=" + dstAdv.Name,
+                    "DstAdvBefore=" + Hash(dstAdv.Before),
+                    "DstAdvAfter=" + Hash(dstAdv.After),
+                    "DstStatPath=" + dstStat.Name,
+                    "DstStatBefore=" + Hash(dstStat.Before),
+                    "DstStatAfter=" + Hash(dstStat.After)
+                }) + "\n";
+
+                result.SourceUuid = srcUuid;
+                result.TargetUuid = dstUuid;
+                result.TargetExisted = dstDat.Before != null;
+                result.RemoveSourcePerformed = removeSource;
+                result.AdvancementsSynced = advSynced;
+                result.AdvancementsClearedStale = advCleared;
+                result.StatsSynced = statSynced;
+                result.StatsClearedStale = statCleared;
+                result.ManifestBackupDir = tx.dir;
+
+                Action verifyTarget = delegate
+                {
+                    byte[] writtenDat = Read(dstDat.Path);
+                    if (Hash(writtenDat) != Hash(dstDat.After)) throw Changed(dstDat.Path);
+                    srcData.VerifyPlayerUuidRewrite(writtenDat, dstUuid);
+                    if (Hash(Read(dstAdv.Path)) != Hash(dstAdv.After)) throw Changed(dstAdv.Path);
+                    if (Hash(Read(dstStat.Path)) != Hash(dstStat.After)) throw Changed(dstStat.Path);
+                };
+
+                tx.Commit(false, verifyTarget, verifyTarget);
+
+                result.Success = result.Verified = true;
+                result.VerificationDetail = "已核对目标 .dat 内部 UUID（" + dstUuid + "）、其余 NBT 字段、压缩格式与全部进度/统计 SHA-256。";
+                result.Log.Add("玩家数据迁移完成：" + srcUuid + " → " + dstUuid + (removeSource ? "（校验通过后已移除源角色文件）" : "（已完整保留源角色文件）"));
+                result.Log.Add("目标档案：" + dstDat.Path + (dstDat.Before != null ? "（已备份并覆盖原目标）" : "（新建）"));
+                result.Log.Add("进度同步：" + (advSynced ? "已同步 advancements" : advCleared ? "源无进度，已备份并清理目标旧残留 advancements" : "源与目标均无 advancements"));
+                result.Log.Add("统计同步：" + (statSynced ? "已同步 stats" : statCleared ? "源无统计，已备份并清理目标旧残留 stats" : "源与目标均无 stats"));
+                result.Log.Add(result.VerificationDetail);
+                result.Log.Add("本次备份 " + tx.dir);
+            }
+        }
+
         private static string PathHash(string world)
         {
             return Hash(Encoding.UTF8.GetBytes(Path.GetFullPath(world).TrimEnd('\\').ToUpperInvariant()));
@@ -234,6 +431,67 @@ namespace MCHostSwitcher.Core
                 "\n还原前将另存当前文件至 " + Path.Combine(dir,"undo");
         }
 
+        private string PreparePlayerMigrateRestore(BackupRecord r)
+        {
+            if (r.GetFirst("WorldPathHash") != PathHash(world))
+                throw Changed(dir);
+            HostData currentLevel = HostData.Level(Read(Path.Combine(world, "level.dat")));
+            bool isModern = WorldLayout.IsReferenceWorld(currentLevel, world);
+            string expectedLayout = isModern ? "players/data" : "playerdata";
+            if (r.GetFirst("Layout") != expectedLayout)
+                throw Changed(dir);
+
+            string srcUuid, dstUuid;
+            if (!NbtReader.TryNormalizeUuid(r.GetFirst("SourceUuid"), out srcUuid) ||
+                !NbtReader.TryNormalizeUuid(r.GetFirst("TargetUuid"), out dstUuid) ||
+                srcUuid == Guid.Empty.ToString() || dstUuid == Guid.Empty.ToString() ||
+                string.Equals(srcUuid, dstUuid, StringComparison.Ordinal))
+                throw Changed(dir);
+
+            string[,] specs = new string[,] {
+                { "DstDat", WorldLayout.PlayerDataRelative(isModern, dstUuid) },
+                { "DstAdv", WorldLayout.AdvancementsRelative(isModern, dstUuid) },
+                { "DstStat", WorldLayout.StatsRelative(isModern, dstUuid) },
+                { "SrcDat", WorldLayout.PlayerDataRelative(isModern, srcUuid) },
+                { "SrcAdv", WorldLayout.AdvancementsRelative(isModern, srcUuid) },
+                { "SrcStat", WorldLayout.StatsRelative(isModern, srcUuid) }
+            };
+
+            List<string> lines = new List<string>();
+            lines.Add("还原玩家数据迁移：" + srcUuid + " → " + dstUuid +
+                (r.GetFirst("RemoveSource") == "1" ? "（含恢复已移除的源角色文件）" : "（复制模式）"));
+
+            int writeCount = 0;
+            for (int i = 0; i < specs.GetLength(0); i++)
+            {
+                string prefix = specs[i, 0];
+                string expectedRel = specs[i, 1];
+                string recordedRel = r.GetFirst(prefix + "Path");
+                string beforeHash = r.GetFirst(prefix + "Before");
+                string afterHash = r.GetFirst(prefix + "After");
+                if (recordedRel != expectedRel || string.IsNullOrEmpty(beforeHash) || string.IsNullOrEmpty(afterHash))
+                    throw Changed(dir);
+
+                byte[] originalBytes = OriginalFile(expectedRel, beforeHash);
+                Part part = new Part(world, expectedRel, null);
+                if (Hash(part.Before) != afterHash)
+                    throw new IOException("玩家文件或进度/统计在迁移后已被外部修改或缺失，为防覆盖新进度已拒绝自动还原。 " + part.Path);
+
+                if (beforeHash != afterHash)
+                {
+                    part.Write = true;
+                    part.After = originalBytes;
+                    writeCount++;
+                    lines.Add((originalBytes == null ? "移除本次新建文件 " : "还原原始文件 ") + part.Path);
+                }
+                parts.Add(part);
+            }
+
+            if (writeCount == 0) throw Changed(dir);
+            lines.Add("还原前将另存当前受影响文件至 " + Path.Combine(dir, "undo"));
+            return string.Join("\n", lines.ToArray());
+        }
+
         private static HostBackup PrepareRestore(BackupRecord r, out string plan)
         {
             string name = r.GetFirst("WorldName");
@@ -263,6 +521,11 @@ namespace MCHostSwitcher.Core
             if (r.IsBinding)
             {
                 plan = tx.PrepareBindingRestore(r);
+                return tx;
+            }
+            if (r.IsPlayerMigrate)
+            {
+                plan = tx.PreparePlayerMigrateRestore(r);
                 return tx;
             }
 
@@ -384,7 +647,7 @@ namespace MCHostSwitcher.Core
                     string manifest = Path.Combine(d, Manifest);
                     if (!BackupPaths.Safe(manifest) || !File.Exists(manifest)) continue;
                     string[] lines = File.ReadAllLines(manifest, Encoding.UTF8);
-                    if ((lines.Contains("Schema=2") || lines.Contains("Schema=3")) && lines.Contains("WorldName=" + Path.GetFileName(world), StringComparer.OrdinalIgnoreCase) &&
+                    if ((lines.Contains("Schema=2") || lines.Contains("Schema=3") || lines.Contains("Schema=4")) && lines.Contains("WorldName=" + Path.GetFileName(world), StringComparer.OrdinalIgnoreCase) &&
                         !lines.Contains("Status=Complete") && !lines.Contains("Status=RolledBack") && !lines.Contains("Status=Restored"))
                         throw new IOException("此世界有未完成操作，需先检查备份记录。 " + d);
                 }
@@ -405,6 +668,11 @@ namespace MCHostSwitcher.Core
         }
 
         private void Commit(bool restore, Action verify)
+        {
+            Commit(restore, verify, null);
+        }
+
+        private void Commit(bool restore, Action verify, Action verifyBeforeDeferred)
         {
             string session = Path.Combine(world, "session.lock");
             CheckPath(session);
@@ -439,7 +707,7 @@ namespace MCHostSwitcher.Core
                     }
                     CheckMetadata();
                     Status(restore ? "Restoring" : "Committing");
-                    foreach (Part part in parts.Where(p => p.Write))
+                    Action<Part> applyPart = delegate(Part part)
                     {
                         Journal("intent " + part.Name);
                         CheckRoster();
@@ -449,11 +717,34 @@ namespace MCHostSwitcher.Core
                         part.CreatedParent = !Directory.Exists(parent);
                         if (part.After == null)
                         {
-                            // Removing a previously created P. Keep the exact current file in undo.
-                            File.Move(part.Path, Path.Combine(dir, archive, "removed.dat"));
+                            string removedPath = Path.Combine(dir, archive, "removed", part.Name);
+                            if (File.Exists(removedPath))
+                            {
+                                removedPath = Path.Combine(dir, archive, "removed",
+                                    Guid.NewGuid().ToString("N").Substring(0, 8) + "_" + Path.GetFileName(part.Name));
+                            }
+                            Directory.CreateDirectory(Path.GetDirectoryName(removedPath));
+                            File.Move(part.Path, removedPath);
                         }
                         else Store(part.Path, part.After);
                         Journal("applied " + part.Name);
+                    };
+                    foreach (Part part in parts.Where(p => p.Write && !p.Deferred))
+                    {
+                        applyPart(part);
+                    }
+                    if (verifyBeforeDeferred != null)
+                    {
+                        Journal("verify-target");
+                        foreach (Part part in parts.Where(p => p.Write && !p.Deferred))
+                        {
+                            if (Hash(Read(part.Path)) != Hash(part.After)) throw Changed(part.Path);
+                        }
+                        verifyBeforeDeferred();
+                    }
+                    foreach (Part part in parts.Where(p => p.Write && p.Deferred))
+                    {
+                        applyPart(part);
                     }
                     Journal("verify");
                     foreach (Part part in parts)

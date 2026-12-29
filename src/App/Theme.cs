@@ -39,6 +39,9 @@ namespace MCHostSwitcher.UI
         public Color DangerBg { get; private set; }
 
         public Color InputBg { get; private set; }
+        public Color InputDisabledBg { get; private set; }
+        public Color InputBorder { get; private set; }
+        public Color InputHoverBorder { get; private set; }
         public Color ListSelectedBg { get; private set; }
         public Color ListHoverBg { get; private set; }
         public Color GridLine { get; private set; }
@@ -72,6 +75,9 @@ namespace MCHostSwitcher.UI
             Danger = Color.FromArgb(0xD9, 0x30, 0x25),
             DangerBg = Color.FromArgb(0xFC, 0xE8, 0xE6),
             InputBg = Color.FromArgb(0xFF, 0xFF, 0xFF),
+            InputDisabledBg = Color.FromArgb(0xF1, 0xF3, 0xF4),
+            InputBorder = Color.FromArgb(0xCF, 0xD5, 0xDC),
+            InputHoverBorder = Color.FromArgb(0x98, 0xA2, 0xB3),
             ListSelectedBg = Color.FromArgb(0xE8, 0xF0, 0xFE),
             ListHoverBg = Color.FromArgb(0xF1, 0xF3, 0xF4),
             GridLine = Color.FromArgb(0xEB, 0xED, 0xF0),
@@ -105,7 +111,10 @@ namespace MCHostSwitcher.UI
             WarningBg = Color.FromArgb(0x3A, 0x2E, 0x14),
             Danger = Color.FromArgb(0xF2, 0x8B, 0x82),
             DangerBg = Color.FromArgb(0x3C, 0x1E, 0x1E),
-            InputBg = Color.FromArgb(0x28, 0x29, 0x2C),
+            InputBg = Color.FromArgb(0x11, 0x12, 0x14),
+            InputDisabledBg = Color.FromArgb(0x18, 0x19, 0x1C),
+            InputBorder = Color.FromArgb(0x32, 0x35, 0x3B),
+            InputHoverBorder = Color.FromArgb(0x52, 0x57, 0x61),
             ListSelectedBg = Color.FromArgb(0x1F, 0x34, 0x52),
             ListHoverBg = Color.FromArgb(0x2A, 0x2D, 0x32),
             GridLine = Color.FromArgb(0x30, 0x31, 0x34),
@@ -121,6 +130,12 @@ namespace MCHostSwitcher.UI
     {
         [DllImport("user32.dll")]
         private static extern uint GetDpiForSystem();
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+        private static extern int SetWindowTheme(IntPtr hWnd, string pszSubAppName, string pszSubIdList);
 
         private static ThemePalette current = ThemePalette.Light;
 
@@ -290,6 +305,66 @@ namespace MCHostSwitcher.UI
             {
                 ApplyTree(child, palette);
             }
+        }
+
+        public static void ApplyTitleBarTheme(Form form)
+        {
+            if (form == null || form.IsDisposed) return;
+            if (!form.IsHandleCreated)
+            {
+                EventHandler onCreated = null;
+                onCreated = delegate
+                {
+                    form.HandleCreated -= onCreated;
+                    ApplyTitleBarTheme(form);
+                };
+                form.HandleCreated += onCreated;
+                return;
+            }
+            try
+            {
+                int dark = IsDark ? 1 : 0;
+                if (DwmSetWindowAttribute(form.Handle, 20, ref dark, sizeof(int)) != 0)
+                {
+                    DwmSetWindowAttribute(form.Handle, 19, ref dark, sizeof(int));
+                }
+                int captionColor = IsDark ? 0x00141313 : unchecked((int)0xFFFFFFFF);
+                DwmSetWindowAttribute(form.Handle, 35, ref captionColor, sizeof(int));
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        public static void ApplyControlTheme(Control ctrl, string themeName)
+        {
+            if (ctrl == null || ctrl.IsDisposed || !ctrl.IsHandleCreated) return;
+            try
+            {
+                SetWindowTheme(ctrl.Handle, themeName, null);
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        public static Color ResolveParentBg(Control ctrl, ThemePalette p)
+        {
+            Control anc = ctrl == null ? null : ctrl.Parent;
+            while (anc != null)
+            {
+                RoundedCardPanel card = anc as RoundedCardPanel;
+                if (card != null)
+                {
+                    return card.GetEffectiveFillColor(p);
+                }
+                if (anc.BackColor.A == 255 && anc.BackColor != Color.Transparent)
+                {
+                    return anc.BackColor;
+                }
+                anc = anc.Parent;
+            }
+            return p.CanvasBg;
         }
     }
 }

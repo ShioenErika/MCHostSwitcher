@@ -70,6 +70,7 @@ namespace MCHostSwitcher.Core
         public long[] BlockData { get; set; }
         public int BlockBitsPerEntry { get; set; }
         public int BlockEntriesPerLong { get; set; }
+        public bool BlockStatesSpanLongs { get; set; }
         public ulong BlockMask { get; set; }
 
         public string[] BiomePalette { get; set; }
@@ -112,13 +113,14 @@ namespace MCHostSwitcher.Core
                 return 0;
             }
             int index = (localY << 8) | (z << 4) | x;
-            int longIdx = index / BlockEntriesPerLong;
-            if (longIdx < 0 || longIdx >= BlockData.Length)
-            {
-                return 0;
-            }
-            int bitOff = (index - longIdx * BlockEntriesPerLong) * BlockBitsPerEntry;
-            int paletteIdx = (int)(((ulong)BlockData[longIdx] >> bitOff) & BlockMask);
+            int bit = index * BlockBitsPerEntry;
+            int longIdx = BlockStatesSpanLongs ? bit >> 6 : index / BlockEntriesPerLong;
+            if (longIdx < 0 || longIdx >= BlockData.Length) return 0;
+            int bitOff = BlockStatesSpanLongs ? bit & 63 : (index % BlockEntriesPerLong) * BlockBitsPerEntry;
+            ulong value = (ulong)BlockData[longIdx] >> bitOff;
+            if (BlockStatesSpanLongs && bitOff + BlockBitsPerEntry > 64)
+                value |= (ulong)BlockData[longIdx + 1] << (64 - bitOff);
+            int paletteIdx = (int)(value & BlockMask);
             if (paletteIdx < 0 || paletteIdx >= BlockPalette.Length)
             {
                 return 0;
@@ -211,6 +213,9 @@ namespace MCHostSwitcher.Core
     public sealed class AnvilChunk
     {
         public int DataVersion { get; set; }
+        public bool LegacySections { get; set; }
+        public bool UsesV8ChunkFormat { get; set; }
+        public int[] LegacyBiomes { get; set; }
         public string Status { get; set; }
         public int XPos { get; set; }
         public int ZPos { get; set; }
@@ -229,6 +234,7 @@ namespace MCHostSwitcher.Core
         public int TotalSlotsPresent { get; set; }
         public int LoadedChunks { get; set; }
         public int SkippedIncompleteChunks { get; set; }
+        public int UnsupportedLegacyChunks { get; set; }
         public int CorruptedChunks { get; set; }
         public List<string> Errors { get; private set; }
 
@@ -353,25 +359,35 @@ namespace MCHostSwitcher.Core
             string worldSaveDir,
             string xaeroRoot,
             string saveName,
-            string xaeroDimFolder)
+            string xaeroDimFolder,
+            XaeroLayoutKind? layoutKind = null)
         {
             // 1. Check world-map/<save>/<dim>/dimension_config.txt
             if (!string.IsNullOrEmpty(xaeroRoot) && !string.IsNullOrEmpty(saveName) && !string.IsNullOrEmpty(xaeroDimFolder))
             {
-                string dimCfg = Path.Combine(xaeroRoot, "world-map", saveName, xaeroDimFolder, "dimension_config.txt");
-                if (File.Exists(dimCfg))
+                XaeroLayout layout = XaeroLayout.Resolve(xaeroRoot, layoutKind);
+                if (layout == null || layout.Kind == XaeroLayoutKind.MixedConflict)
+                    throw new IOException("请先选择要读取的 Xaero 布局。");
+                string dimCfg = Path.Combine(layout.WorldMapRoot, saveName, xaeroDimFolder, "dimension_config.txt");
+                if (File.Exists(dimCfg) && BackupPaths.Safe(dimCfg))
                 {
                     try
                     {
                         foreach (string line in File.ReadAllLines(dimCfg))
                         {
                             string t = line.Trim();
+                            // MapDimensionTypeInfo.toString (1.38.8): namespace$path:skyLight$ambientLight$...
+                            if (t.StartsWith("dimensionType:", StringComparison.Ordinal))
+                            {
+                                string id = t.Substring("dimensionType:".Length).Split(':')[0].Trim();
+                                if (id.IndexOf('$') > 0) return id.Replace('$', ':');
+                            }
                             if (t.StartsWith("dimensionTypeId:", StringComparison.Ordinal))
                             {
                                 string val = t.Substring("dimensionTypeId:".Length).Trim();
                                 if (!string.IsNullOrEmpty(val))
                                 {
-                                    return val;
+                                    return val.Replace('$', ':');
                                 }
                             }
                         }
@@ -379,9 +395,10 @@ namespace MCHostSwitcher.Core
                     catch (Exception) { }
                 }
 
-                // 2. Check minimap/<save>/config.txt
-                string mmCfg = Path.Combine(xaeroRoot, "minimap", saveName, "config.txt");
-                if (File.Exists(mmCfg))
+                // 2. Check minimap/<save>/config.txt (Minimap uses %us% for singleplayer underscores)
+                string mmSaveName = XaeroNameCodec.ResolveMinimapSourceName(layout.MinimapRoot, saveName, ConversionDirection.HostToGuest);
+                string mmCfg = Path.Combine(layout.MinimapRoot, mmSaveName, "config.txt");
+                if (File.Exists(mmCfg) && BackupPaths.Safe(mmCfg))
                 {
                     string wmKey = XaeroConversionService.GetWorldMapConnectionDimKey(xaeroDimFolder);
                     string prefix = "dimensionType:" + wmKey + ":";
@@ -433,7 +450,8 @@ namespace MCHostSwitcher.Core
             string xaeroRoot,
             string saveName,
             string xaeroDimFolder,
-            out string reason)
+            out string reason,
+            XaeroLayoutKind? layoutKind = null)
         {
             reason = string.Empty;
             if (string.Equals(xaeroDimFolder, "DIM-1", StringComparison.OrdinalIgnoreCase))
@@ -446,11 +464,11 @@ namespace MCHostSwitcher.Core
             string levelType = ReadLevelDatDimensionType(worldSaveDir, xaeroDimFolder, out inlineCeiling);
             if (inlineCeiling)
             {
-                reason = "level.dat has_ceiling=1";
+                reason = "世界生成设置 has_ceiling=1";
                 return true;
             }
 
-            string dimType = ResolveDimensionTypeId(worldSaveDir, xaeroRoot, saveName, xaeroDimFolder);
+            string dimType = ResolveDimensionTypeId(worldSaveDir, xaeroRoot, saveName, xaeroDimFolder, layoutKind);
             if (string.Equals(dimType, "minecraft:the_nether", StringComparison.OrdinalIgnoreCase) ||
                 dimType.EndsWith(":the_nether", StringComparison.OrdinalIgnoreCase) ||
                 dimType.IndexOf("nether", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -462,7 +480,7 @@ namespace MCHostSwitcher.Core
             if (!string.IsNullOrEmpty(levelType) &&
                 levelType.IndexOf("nether", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                reason = "level.dat type=" + levelType;
+                reason = "世界生成设置 type=" + levelType;
                 return true;
             }
 
@@ -565,7 +583,43 @@ namespace MCHostSwitcher.Core
             return xaeroDimFolder.Replace('$', ':').Replace('%', '/');
         }
 
-        private static string ReadLevelDatDimensionType(
+        internal static int ReadWorldVersion(string worldSaveDir)
+        {
+            if (string.IsNullOrEmpty(worldSaveDir)) return -1;
+            string path = Path.Combine(worldSaveDir, "level.dat");
+            if (File.Exists(path) && BackupPaths.Safe(path))
+            {
+                try
+                {
+                    bool gz;
+                    byte[] nbt = NbtReader.ReadNbtFile(path, out gz);
+                    var data = NbtReader.Find(NbtReader.Children(nbt, NbtReader.RootPayloadStart(nbt)), "Data");
+                    if (data != null && data.Type == NbtReader.TagCompound)
+                    {
+                        var dv = NbtReader.Find(NbtReader.Children(nbt, data.Start), "DataVersion");
+                        if (dv != null && dv.Type == NbtReader.TagInt) return NbtReader.ReadInt(nbt, dv.Start);
+                    }
+                }
+                catch (IOException) { }
+                catch (NbtException) { }
+            }
+            string wgsPath = Path.Combine(worldSaveDir, "data", "minecraft", "world_gen_settings.dat");
+            if (File.Exists(wgsPath) && BackupPaths.Safe(wgsPath))
+            {
+                try
+                {
+                    bool gz;
+                    byte[] nbt = NbtReader.ReadNbtFile(wgsPath, out gz);
+                    var dv = NbtReader.Find(NbtReader.Children(nbt, NbtReader.RootPayloadStart(nbt)), "DataVersion");
+                    if (dv != null && dv.Type == NbtReader.TagInt) return NbtReader.ReadInt(nbt, dv.Start);
+                }
+                catch (IOException) { }
+                catch (NbtException) { }
+            }
+            return -1;
+        }
+
+        internal static string ReadLevelDatDimensionType(
             string worldSaveDir,
             string xaeroDimFolder,
             out bool inlineHasCeiling)
@@ -576,21 +630,26 @@ namespace MCHostSwitcher.Core
                 return null;
             }
             string levelDatPath = Path.Combine(worldSaveDir, "level.dat");
-            if (!File.Exists(levelDatPath))
-            {
-                return null;
-            }
             string colonId = XaeroConversionService.GetWorldMapConnectionDimKey(xaeroDimFolder).Replace('$', ':');
             try
             {
                 bool gz;
-                byte[] nbt = NbtReader.ReadNbtFile(levelDatPath, out gz);
-                int rootStart = NbtReader.RootPayloadStart(nbt);
-                List<NbtTag> rootTags = NbtReader.Children(nbt, rootStart);
-                NbtTag dataTag = NbtReader.Find(rootTags, "Data");
-                if (dataTag == null || dataTag.Type != NbtReader.TagCompound) return null;
-                List<NbtTag> dataTags = NbtReader.Children(nbt, dataTag.Start);
-                NbtTag wgsTag = NbtReader.Find(dataTags, "WorldGenSettings");
+                byte[] nbt = null;
+                NbtTag wgsTag = null;
+                if (File.Exists(levelDatPath) && BackupPaths.Safe(levelDatPath))
+                {
+                    nbt = NbtReader.ReadNbtFile(levelDatPath, out gz);
+                    NbtTag data = NbtReader.Find(NbtReader.Children(nbt, NbtReader.RootPayloadStart(nbt)), "Data");
+                    if (data != null && data.Type == NbtReader.TagCompound)
+                        wgsTag = NbtReader.Find(NbtReader.Children(nbt, data.Start), "WorldGenSettings");
+                }
+                if (wgsTag == null)
+                {
+                    string path = Path.Combine(worldSaveDir, "data", "minecraft", "world_gen_settings.dat");
+                    if (!File.Exists(path) || !BackupPaths.Safe(path)) return null;
+                    nbt = NbtReader.ReadNbtFile(path, out gz);
+                    wgsTag = NbtReader.Find(NbtReader.Children(nbt, NbtReader.RootPayloadStart(nbt)), "data");
+                }
                 if (wgsTag == null || wgsTag.Type != NbtReader.TagCompound) return null;
                 List<NbtTag> wgsTags = NbtReader.Children(nbt, wgsTag.Start);
                 NbtTag dimsTag = NbtReader.Find(wgsTags, "dimensions");
@@ -613,11 +672,13 @@ namespace MCHostSwitcher.Core
                     {
                         inlineHasCeiling = true;
                     }
+                    // Inline types have no registry key. Use the dimension id, as for an unknown type.
+                    return colonId;
                 }
             }
             catch (Exception)
             {
-                // Ignore corrupt level.dat metadata
+                // Optional world generation metadata may be missing or corrupt.
             }
             return null;
         }
@@ -625,6 +686,13 @@ namespace MCHostSwitcher.Core
 
     public static class AnvilRegionReader
     {
+        internal const string LegacyWarning = "检测到 MC 1.12.2 及更早旧区块格式，暂不支持离线补图。请在游戏内点击「转换所有区域」后再转换。";
+
+        private sealed class LegacyChunkException : NotSupportedException
+        {
+            internal LegacyChunkException() : base(LegacyWarning) { }
+        }
+
         private static readonly HashSet<string> AcceptedStatuses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "features",
@@ -640,7 +708,8 @@ namespace MCHostSwitcher.Core
         public static AnvilRegionReadSummary ReadRegionChunks(
             string mcaPath,
             Action<int, int, AnvilChunk> onChunk,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            int? probeWorldVersion = null)
         {
             AnvilRegionReadSummary summary = new AnvilRegionReadSummary();
             if (string.IsNullOrEmpty(mcaPath) || !File.Exists(mcaPath))
@@ -730,10 +799,17 @@ namespace MCHostSwitcher.Core
                         }
 
                         summary.LoadedChunks++;
+                        if (probeWorldVersion.HasValue) break;
                         if (onChunk != null)
                         {
                             onChunk(localCx, localCz, chunk);
                         }
+                    }
+                    catch (LegacyChunkException)
+                    {
+                        if (++summary.UnsupportedLegacyChunks == 1) summary.Errors.Add(LegacyWarning);
+                        // An old level.dat plus an actual numeric-ID chunk suffices for preflight.
+                        if (probeWorldVersion > 0 && probeWorldVersion < 1451) break;
                     }
                     catch (OperationCanceledException)
                     {
@@ -826,20 +902,69 @@ namespace MCHostSwitcher.Core
             int rootStart = NbtReader.RootPayloadStart(nbt);
             List<NbtTag> rootTags = NbtReader.Children(nbt, rootStart);
 
-            // Check chunk generation status (matches Xaero WorldDataReader)
-            string status = ReadChunkStatus(nbt, rootTags);
-            if (!IsAcceptedStatus(status))
-            {
-                return null;
-            }
-
             AnvilChunk chunk = new AnvilChunk();
-            chunk.Status = status;
-
             NbtTag dvTag = NbtReader.Find(rootTags, "DataVersion");
             if (dvTag != null && dvTag.Type == NbtReader.TagInt)
-            {
                 chunk.DataVersion = NbtReader.ReadInt(nbt, dvTag.Start);
+
+            NbtTag level = NbtReader.Find(rootTags, "Level");
+            if (level != null && level.Type == NbtReader.TagCompound && NbtReader.Find(rootTags, "sections") == null)
+            {
+                chunk.LegacySections = true;
+                rootTags = NbtReader.Children(nbt, level.Start);
+            }
+
+            // Pre-flattening chunks often have no Status. Identify them before filtering incomplete chunks.
+            NbtTag sectionsTag = NbtReader.Find(rootTags, chunk.LegacySections ? "Sections" : "sections");
+            bool hasModernStatus;
+            chunk.Status = ReadChunkStatus(nbt, rootTags, out hasModernStatus);
+            if (!chunk.LegacySections && hasModernStatus)
+            {
+                chunk.UsesV8ChunkFormat = true;
+            }
+            bool accepted = IsAcceptedStatus(chunk.Status);
+            if (!chunk.LegacySections && !accepted) return null;
+            bool hasPalette = false;
+            if (sectionsTag != null && sectionsTag.Type == NbtReader.TagList)
+            {
+                int elemType, count;
+                var starts = NbtReader.ReadListElementStarts(nbt, sectionsTag.Start, out elemType, out count);
+                if (elemType == NbtReader.TagCompound)
+                {
+                    foreach (int start in starts)
+                    {
+                        var tags = NbtReader.Children(nbt, start);
+                        if (chunk.LegacySections)
+                        {
+                            if (tags.Any(t => t.Type == NbtReader.TagByteArray && (t.Name == "Blocks" || t.Name == "Data")))
+                                throw new LegacyChunkException();
+                            hasPalette |= NbtReader.Find(tags, "Palette") != null;
+                        }
+                        if (accepted)
+                        {
+                            AnvilSection section = ParseSection(nbt, tags, chunk);
+                            if (section != null) chunk.Sections.Add(section);
+                        }
+                    }
+                }
+            }
+            if (chunk.LegacySections && !hasPalette && chunk.DataVersion < 1451)
+                throw new LegacyChunkException();
+
+            if (!accepted) return null;
+            if (chunk.LegacySections)
+            {
+                NbtTag biomes = NbtReader.Find(rootTags, "Biomes");
+                if (biomes != null && biomes.Type == NbtReader.TagIntArray)
+                {
+                    int length = NbtReader.ReadInt(nbt, biomes.Start);
+                    if (length == 256 || length == 1024)
+                    {
+                        chunk.LegacyBiomes = new int[length];
+                        for (int i = 0; i < length; i++)
+                            chunk.LegacyBiomes[i] = NbtReader.ReadInt(nbt, biomes.Start + 4 + i * 4);
+                    }
+                }
             }
             NbtTag xTag = NbtReader.Find(rootTags, "xPos");
             if (xTag != null && xTag.Type == NbtReader.TagInt)
@@ -858,25 +983,6 @@ namespace MCHostSwitcher.Core
                 chunk.HasYPos = true;
             }
 
-            NbtTag sectionsTag = NbtReader.Find(rootTags, "sections");
-            if (sectionsTag != null && sectionsTag.Type == NbtReader.TagList)
-            {
-                int elemType, count;
-                List<int> elemStarts = NbtReader.ReadListElementStarts(nbt, sectionsTag.Start, out elemType, out count);
-                if (elemType == NbtReader.TagCompound)
-                {
-                    for (int i = 0; i < count; i++)
-                    {
-                        List<NbtTag> secTags = NbtReader.Children(nbt, elemStarts[i]);
-                        AnvilSection section = ParseSection(nbt, secTags);
-                        if (section != null)
-                        {
-                            chunk.Sections.Add(section);
-                        }
-                    }
-                }
-            }
-
             // Sort descending by SectionY for top-down surface scanning
             chunk.Sections.Sort(delegate(AnvilSection a, AnvilSection b)
             {
@@ -886,8 +992,17 @@ namespace MCHostSwitcher.Core
             return chunk;
         }
 
-        private static string ReadChunkStatus(byte[] nbt, List<NbtTag> rootTags)
+        private static string ReadChunkStatus(byte[] nbt, List<NbtTag> rootTags, out bool hasModernStatus)
         {
+            hasModernStatus = false;
+            NbtTag lowerStatusCheck = NbtReader.Find(rootTags, "status");
+            NbtTag retroCheck = NbtReader.Find(rootTags, "retrogen");
+            if ((lowerStatusCheck != null && lowerStatusCheck.Type == NbtReader.TagString) ||
+                (retroCheck != null && retroCheck.Type == NbtReader.TagCompound))
+            {
+                hasModernStatus = true;
+            }
+
             NbtTag bzrTag = NbtReader.Find(rootTags, "below_zero_retrogen");
             if (bzrTag != null && bzrTag.Type == NbtReader.TagCompound)
             {
@@ -897,6 +1012,19 @@ namespace MCHostSwitcher.Core
                 {
                     return NbtReader.ReadString(nbt, targetStatus.Start);
                 }
+            }
+            if (retroCheck != null && retroCheck.Type == NbtReader.TagCompound)
+            {
+                List<NbtTag> retroFields = NbtReader.Children(nbt, retroCheck.Start);
+                NbtTag targetStatus = NbtReader.Find(retroFields, "target_status");
+                if (targetStatus != null && targetStatus.Type == NbtReader.TagString)
+                {
+                    return NbtReader.ReadString(nbt, targetStatus.Start);
+                }
+            }
+            if (lowerStatusCheck != null && lowerStatusCheck.Type == NbtReader.TagString)
+            {
+                return NbtReader.ReadString(nbt, lowerStatusCheck.Start);
             }
             NbtTag statusTag = NbtReader.Find(rootTags, "Status");
             if (statusTag != null && statusTag.Type == NbtReader.TagString)
@@ -921,7 +1049,7 @@ namespace MCHostSwitcher.Core
             return AcceptedStatuses.Contains(s);
         }
 
-        private static AnvilSection ParseSection(byte[] nbt, List<NbtTag> secTags)
+        private static AnvilSection ParseSection(byte[] nbt, List<NbtTag> secTags, AnvilChunk chunk)
         {
             NbtTag yTag = NbtReader.Find(secTags, "Y");
             if (yTag == null)
@@ -949,37 +1077,82 @@ namespace MCHostSwitcher.Core
 
             // block_states
             NbtTag bsTag = NbtReader.Find(secTags, "block_states");
-            if (bsTag != null && bsTag.Type == NbtReader.TagCompound)
+            bool legacy = chunk.LegacySections;
+            if (legacy || (bsTag != null && bsTag.Type == NbtReader.TagCompound))
             {
-                List<NbtTag> bsFields = NbtReader.Children(nbt, bsTag.Start);
-                NbtTag palTag = NbtReader.Find(bsFields, "palette");
+                List<NbtTag> bsFields = legacy ? secTags : NbtReader.Children(nbt, bsTag.Start);
+                NbtTag palTag = NbtReader.Find(bsFields, legacy ? "Palette" : "palette");
                 if (palTag != null && palTag.Type == NbtReader.TagList)
                 {
                     int elemType, count;
                     List<int> palStarts = NbtReader.ReadListElementStarts(nbt, palTag.Start, out elemType, out count);
-                    if (elemType == NbtReader.TagCompound && count > 0)
+                    if (count > 0)
                     {
                         BlockStateEntry[] palette = new BlockStateEntry[count];
-                        for (int i = 0; i < count; i++)
+                        if (elemType == NbtReader.TagCompound)
                         {
-                            int s = palStarts[i];
-                            int e = NbtReader.Skip(nbt, s, NbtReader.TagCompound);
-                            palette[i] = ParseBlockStateEntry(nbt, s, e);
+                            for (int i = 0; i < count; i++)
+                            {
+                                int s = palStarts[i];
+                                int e = NbtReader.Skip(nbt, s, NbtReader.TagCompound);
+                                bool isV8Entry;
+                                palette[i] = ParseBlockStateEntry(nbt, s, e, out isV8Entry);
+                                if (!legacy && isV8Entry)
+                                {
+                                    chunk.UsesV8ChunkFormat = true;
+                                }
+                            }
+                        }
+                        else if (!legacy && elemType == NbtReader.TagString)
+                        {
+                            chunk.UsesV8ChunkFormat = true;
+                            for (int i = 0; i < count; i++)
+                            {
+                                string blockName = NbtReader.ReadString(nbt, palStarts[i]);
+                                if (string.IsNullOrEmpty(blockName))
+                                {
+                                    throw new NbtException("方块调色板字符串条目为空");
+                                }
+                                palette[i] = BlockStateEntry.CreateSimple(blockName);
+                            }
+                        }
+                        else
+                        {
+                            throw new NbtException("不支持的方块调色板列表元素类型：" + elemType);
                         }
                         sec.BlockPalette = palette;
 
-                        NbtTag dataTag = NbtReader.Find(bsFields, "data");
+                        NbtTag dataTag = NbtReader.Find(bsFields, legacy ? "BlockStates" : "data");
+                        if (legacy && count > 1 && (dataTag == null || dataTag.Type != NbtReader.TagLongArray))
+                            throw new NbtException("旧区块缺少 BlockStates 长整型数组");
                         if (count > 1 && dataTag != null && dataTag.Type == NbtReader.TagLongArray)
                         {
                             long[] data = NbtReader.ReadLongArray(nbt, dataTag.Start);
-                            int bits = ResolveBitsPerEntry(count, data.Length, 4096, 4);
-                            if (bits > 0)
+                            int bits;
+                            if (legacy)
                             {
-                                sec.BlockData = data;
-                                sec.BlockBitsPerEntry = bits;
-                                sec.BlockEntriesPerLong = 64 / bits;
-                                sec.BlockMask = (1UL << bits) - 1UL;
+                                bits = Math.Max(4, AnvilSection.CeilLog2(count));
+                                int perLong = 64 / bits;
+                                int packed = (4096 * bits + 63) / 64;
+                                int padded = (4096 + perLong - 1) / perLong;
+                                bool spanning = chunk.DataVersion < 2529;
+                                if (chunk.DataVersion == 0) spanning = data.Length == packed && packed != padded;
+                                if (data.Length != (spanning ? packed : padded))
+                                    throw new NbtException("BlockStates 长度与调色板及 DataVersion 不符");
+                                sec.BlockStatesSpanLongs = spanning;
                             }
+                            else
+                            {
+                                bits = ResolveBitsPerEntry(count, data.Length, 4096, 4);
+                                if (bits <= 0)
+                                {
+                                    throw new NbtException("block_states.data 长度与调色板大小不符：" + data.Length);
+                                }
+                            }
+                            sec.BlockData = data;
+                            sec.BlockBitsPerEntry = bits;
+                            sec.BlockEntriesPerLong = 64 / bits;
+                            sec.BlockMask = (1UL << bits) - 1UL;
                         }
                     }
                 }
@@ -1066,22 +1239,66 @@ namespace MCHostSwitcher.Core
             return 0;
         }
 
-        private static BlockStateEntry ParseBlockStateEntry(byte[] nbt, int compoundStart, int compoundEnd)
+        private static BlockStateEntry ParseBlockStateEntry(byte[] nbt, int compoundStart, int compoundEnd, out bool isV8Format)
         {
+            isV8Format = false;
             List<NbtTag> fields = NbtReader.Children(nbt, compoundStart);
-            NbtTag nameTag = NbtReader.Find(fields, "Name");
-            string name = (nameTag != null && nameTag.Type == NbtReader.TagString)
-                ? NbtReader.ReadString(nbt, nameTag.Start)
-                : "minecraft:air";
 
-            NbtTag propsTag = NbtReader.Find(fields, "Properties");
-            bool hasProps = propsTag != null && propsTag.Type == NbtReader.TagCompound;
+            // MC 26.3+ heterogeneous list string wrapper: { "": "minecraft:grass_block" }
+            if (fields.Count == 1 && fields[0].Name.Length == 0 && fields[0].Type == NbtReader.TagString)
+            {
+                isV8Format = true;
+                string wrappedName = NbtReader.ReadString(nbt, fields[0].Start);
+                if (string.IsNullOrEmpty(wrappedName))
+                {
+                    throw new NbtException("方块调色板异构字符串条目为空");
+                }
+                return BlockStateEntry.CreateSimple(wrappedName);
+            }
+
+            NbtTag idTag = NbtReader.Find(fields, "id");
+            NbtTag nameTag = NbtReader.Find(fields, "Name");
+            string name;
+            if (idTag != null && idTag.Type == NbtReader.TagString)
+            {
+                isV8Format = true;
+                name = NbtReader.ReadString(nbt, idTag.Start);
+            }
+            else if (nameTag != null && nameTag.Type == NbtReader.TagString)
+            {
+                name = NbtReader.ReadString(nbt, nameTag.Start);
+            }
+            else
+            {
+                throw new NbtException("方块调色板条目缺少有效的 Name 或 id 字符串标签");
+            }
+
+            if (string.IsNullOrEmpty(name))
+            {
+                throw new NbtException("方块调色板名称为空");
+            }
+
+            NbtTag lowerPropsTag = NbtReader.Find(fields, "properties");
+            NbtTag upperPropsTag = NbtReader.Find(fields, "Properties");
+            NbtTag propsTag = null;
+            if (lowerPropsTag != null && lowerPropsTag.Type == NbtReader.TagCompound)
+            {
+                isV8Format = true;
+                propsTag = lowerPropsTag;
+            }
+            else if (upperPropsTag != null && upperPropsTag.Type == NbtReader.TagCompound)
+            {
+                propsTag = upperPropsTag;
+            }
+
+            bool hasProps = propsTag != null;
             bool isWaterlogged = false;
             bool isSnowy = false;
 
             if (hasProps)
             {
                 List<NbtTag> props = NbtReader.Children(nbt, propsTag.Start);
+                hasProps = props.Count > 0;
                 NbtTag wl = NbtReader.Find(props, "waterlogged");
                 if (wl != null && wl.Type == NbtReader.TagString)
                 {
@@ -1105,7 +1322,7 @@ namespace MCHostSwitcher.Core
             entry.Name = name;
             entry.RawCompoundPayload = rawPayload;
             entry.CanonicalKey = hasProps
-                ? (name + "|" + Convert.ToBase64String(rawPayload))
+                ? (name + "|" + Convert.ToBase64String(nbt, propsTag.Start, propsTag.End - propsTag.Start))
                 : name;
             entry.IsGrassBlockDefault = string.Equals(name, "minecraft:grass_block", StringComparison.Ordinal) && !isSnowy;
             entry.IsWater = string.Equals(name, "minecraft:water", StringComparison.Ordinal);

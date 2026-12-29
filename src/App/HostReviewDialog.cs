@@ -30,6 +30,7 @@ namespace MCHostSwitcher.UI
             MinimumSize = new Size(Math.Min(area.Width - 16, ThemeManager.S(460)), Math.Min(area.Height - 24, ThemeManager.S(340)));
             Size = new Size(Math.Min(area.Width - 24, ThemeManager.S(840)), Math.Min(area.Height - 32, ThemeManager.S(height)));
             Padding = ThemeManager.SPad(18, 14, 18, 12);
+            ThemeManager.ApplyTitleBarTheme(this);
 
             footer = new FlowLayoutPanel
             {
@@ -227,7 +228,7 @@ namespace MCHostSwitcher.UI
             choiceCard.ApplyTheme(dialog.theme);
             Color choiceBg = choiceCard.GetEffectiveFillColor(dialog.theme);
 
-            RadioButton useLocal = new RadioButton
+            RadioButton useLocal = new ModernRadioButton
             {
                 Text = "保留本地主机进度，把它写入当前房主的玩家文件",
                 AutoSize = false,
@@ -235,7 +236,7 @@ namespace MCHostSwitcher.UI
                 ForeColor = dialog.theme.TextPrimary,
                 BackColor = choiceBg
             };
-            RadioButton keepPlayer = new RadioButton
+            RadioButton keepPlayer = new ModernRadioButton
             {
                 Text = "保留玩家文件进度，不改动当前房主的玩家文件",
                 AutoSize = false,
@@ -375,6 +376,24 @@ namespace MCHostSwitcher.UI
                     };
                 }
                 return dialog.ShowDialog(owner) == DialogResult.OK;
+            }
+        }
+
+        internal static void CompleteMigration(
+            IWin32Window owner,
+            string world,
+            PlayerMigrateResult result)
+        {
+            using (var dialog = new HostReviewDialog("玩家数据转换完成", 430, "关闭"))
+            {
+                string text =
+                    string.Join("\n", result.Log.ToArray()) +
+                    "\n\n世界存档路径\n" + world +
+                    "\n\n如需撤销本次转换，可在主界面点击「备份管理与还原」一键无损恢复。";
+                dialog.body.Controls.Add(dialog.WrapTextCard(text, false, true));
+                dialog.OpenFolderButton("查看本次备份", "\"" + result.ManifestBackupDir + "\"");
+                dialog.OpenFolderButton("定位世界存档", "/select,\"" + world + "\"");
+                dialog.ShowDialog(owner);
             }
         }
     }

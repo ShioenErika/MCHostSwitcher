@@ -21,6 +21,7 @@ $iconPath = Join-Path $PSScriptRoot 'src\App\app.ico'
 $cscArgs = @(
     '/nologo',
     '/codepage:65001',
+    '/langversion:5',
     '/target:winexe',
     '/platform:anycpu',
     '/optimize+',

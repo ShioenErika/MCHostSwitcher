@@ -34,21 +34,43 @@ namespace MCHostSwitcher.Core
         {
             string dir=Path.Combine(dimension,"cm$converted");
             if(!Directory.Exists(dir)) return false;
-            int good=0, bad=0;
-            foreach(string p in Regions(dir))
+            int count = VerifyRegions(dir, v, token);
+            if (count == 0) v.Warnings.Add(Path.GetFileName(dimension)+" 原生目录没有可用区域，将尝试补图或跳过。");
+            return count > 0;
+        }
+
+        internal static int VerifyRegions(string dir, ValidationResult v, CancellationToken token)
+        {
+            int count = 0;
+            foreach (string path in Regions(dir))
             {
                 token.ThrowIfCancellationRequested();
-                var vr=XaeroRegionVerifier.VerifyZip(p);
-                if(!vr.IsValid || vr.LoadedTileCount==0)
+                var vr = XaeroRegionVerifier.VerifyNative(path);
+                if (!vr.IsValid || (vr.Level == RegionVerificationLevel.FullDecode && vr.LoadedTileCount == 0))
                 {
-                    bad++;
-                    v.Warnings.Add("无效原生区域："+p);
+                    v.Errors.Add("无效原生区域：" + path + " · " + (vr.ErrorMessage ?? "没有可用图块"));
+                    continue;
                 }
-                else good++;
+                count++;
+                if (vr.Level == RegionVerificationLevel.PassthroughNewerVersion)
+                {
+                    string note = "region.xaero v" + vr.MajorVersion + "." + vr.MinorVersion + "（原生透传）";
+                    if (!v.Details.Contains(note)) v.Details.Add(note);
+                }
             }
-            if(bad!=0 && good!=0) v.Errors.Add("原生地图含部分损坏的区域，请先修复或重新转换："+dimension);
-            if(good==0) v.Warnings.Add(Path.GetFileName(dimension)+" 原生目录没有可用区域，将尝试补图或跳过。");
-            return good>0;
+            return count;
+        }
+
+        private static readonly Regex Cache = new Regex(@"^cache(_[0-9]+)?$", RegexOptions.IgnoreCase);
+
+        internal static IEnumerable<string> Caches(string folder)
+        {
+            return Directory.GetDirectories(folder).Select(Path.GetFileName).Where(n => Cache.IsMatch(n));
+        }
+
+        internal static bool Temporary(string path)
+        {
+            return path.EndsWith(".temp", StringComparison.OrdinalIgnoreCase);
         }
 
         // A folder left behind by a launcher is not evidence of a populated world.
@@ -78,26 +100,30 @@ namespace MCHostSwitcher.Core
 
         public static void Validate(ConversionOptions o,ValidationResult v,string src,string mm)
         {
-            if(!BackupPaths.Name(v.TargetSaveName)) throw new IOException("目标名称无效。");
+            string targetMini = string.IsNullOrEmpty(v.TargetMinimapSaveName) ? v.TargetSaveName : v.TargetMinimapSaveName;
+            string sourceMini = string.IsNullOrEmpty(v.SourceMinimapSaveName) ? o.SaveName : v.SourceMinimapSaveName;
+            if(!BackupPaths.Name(v.TargetSaveName) || !BackupPaths.Name(targetMini)) throw new IOException("目标名称无效。");
             string root=v.EffectiveOutputXaeroRoot;
-            string dst=Path.Combine(root,"world-map",v.TargetSaveName);
+            string dst=Path.Combine(v.OutputLayout.WorldMapRoot,v.TargetSaveName);
             BackupPaths.CheckTree(dst);
-            if(mm!=null) BackupPaths.CheckTree(Path.Combine(root,"minimap",v.TargetSaveName));
+            if(mm!=null) BackupPaths.CheckTree(Path.Combine(v.OutputLayout.MinimapRoot,targetMini));
             if(!v.IsCustomExport)
             {
-                if(!BackupPaths.Safe(Path.Combine(root,".xaero-converter-backups"))) throw new IOException("备份目录不可用。");
+                if(!BackupPaths.Safe(v.Layout.BackupRoot)) throw new IOException("备份目录不可用。");
                 var ctx=new WorkspaceContext{XaeroRoot=root};
+                var names = new[]{o.SaveName,v.TargetSaveName,sourceMini,targetMini};
                 foreach(var r in new BackupRestoreService().ListRecentBackups(ctx))
-                    if(r.Pending && new[]{o.SaveName,v.TargetSaveName}.Any(n=>new[]{r.GetFirst("SourceSave"),r.GetFirst("TargetSave")}.Contains(n,StringComparer.OrdinalIgnoreCase)))
+                    if(r.Pending && names.Any(n=>new[]{r.GetFirst("SourceSave"),r.GetFirst("TargetSave"),r.GetFirst("SourceMinimapSave"),r.GetFirst("TargetMinimapSave")}.Contains(n,StringComparer.OrdinalIgnoreCase)))
                         throw new IOException("存在中断记录，请先检查："+r.BackupDir);
             }
             if(o.Direction==ConversionDirection.GuestToHost)
             {
-                string save=Path.Combine(Path.GetDirectoryName(root),"saves",v.TargetSaveName);
+                string save=string.IsNullOrEmpty(v.Layout.GameRoot) ? null : Path.Combine(v.Layout.GameRoot,"saves",o.TargetWorldName.Trim());
                 string actual;
-                string reason = !BackupPaths.Safe(save) || !File.Exists(Path.Combine(save,"level.dat")) ? "缺少可用的 level.dat" :
+                string reason = string.IsNullOrEmpty(save) ? "无法定位本地 saves 目录" :
+                    !BackupPaths.Safe(save) || !File.Exists(Path.Combine(save,"level.dat")) ? "缺少可用的 level.dat" :
                     !XaeroTemplateScanner.TryReadWorldIdFromSave(save, out actual) ? "没有可读取的世界 ID" :
-                    actual != v.DetectedWorldId ? "世界 ID 不匹配" :
+                    v.Multiworlds.Values.Any(id => id != actual) ? "世界 ID 不匹配" :
                     !HasWorldRegion(save, o.ScanToken) ? "未找到已分配区块的主世界区域" : null;
                 if (reason != null)
                 {
@@ -105,11 +131,8 @@ namespace MCHostSwitcher.Core
                     if(o.OutputMode==ConversionOutputMode.InPlaceMove) v.Errors.Add(msg);
                     else v.Warnings.Add(msg);
                 }
-                bool hasRegions = false;
-                foreach (string dim in Directory.GetDirectories(src))
-                    foreach (string mw in Directory.GetDirectories(dim, "mw$*"))
-                        foreach (string file in Regions(mw))
-                            if (new FileInfo(file).Length > 0) hasRegions = true;
+                bool hasRegions = v.Multiworlds.Any(pair =>
+                    Regions(Path.Combine(src, pair.Key, "mw$" + pair.Value)).Any());
                 if (!hasRegions)
                 {
                     const string msg = "联机地图没有非空区域文件，请核对源地图。";
@@ -125,7 +148,7 @@ namespace MCHostSwitcher.Core
                     string cm=Path.Combine(dim,"cm$converted");
                     if(Directory.Exists(cm))
                     {
-                        foreach(string name in new[]{"cache","cache_1",".lock"})
+                        foreach(string name in Caches(dim).Concat(new[]{".lock"}))
                         {
                             string a=Path.Combine(dim,name);
                             string b=Path.Combine(cm,name);
@@ -140,6 +163,7 @@ namespace MCHostSwitcher.Core
                     string caves=Path.Combine(dim,"caves");
                     if(Directory.Exists(caves)) foreach(var f in Directory.GetFiles(caves,"*",SearchOption.AllDirectories))
                     {
+                        if(Temporary(f)) continue;
                         if(IsArchive(f))
                         {
                             int layer;
@@ -165,8 +189,13 @@ namespace MCHostSwitcher.Core
         static string Fingerprint(ConversionOptions o,ValidationResult v,params string[] dirs)
         {
             var b=new System.Text.StringBuilder();
-            b.AppendLine(v.EffectiveWorldId).AppendLine(v.ResolvedWorldSaveDir);
-            foreach(var d in dirs.Concat(new[]{o.IncludeMinimapWaypoints?Path.Combine(v.EffectiveOutputXaeroRoot,"minimap",v.TargetSaveName):null}))
+            b.AppendLine(v.Layout.Kind.ToString()).AppendLine(v.OutputLayout.Kind.ToString());
+            foreach (var pair in v.Multiworlds.OrderBy(p => p.Key, StringComparer.Ordinal))
+                b.AppendLine(pair.Key + "|" + pair.Value);
+            b.AppendLine(v.EffectiveWorldId).AppendLine(v.ResolvedWorldSaveDir)
+                .AppendLine(v.SourceMinimapSaveName ?? "").AppendLine(v.TargetMinimapSaveName ?? "");
+            string targetMini = string.IsNullOrEmpty(v.TargetMinimapSaveName) ? v.TargetSaveName : v.TargetMinimapSaveName;
+            foreach(var d in dirs.Concat(new[]{o.IncludeMinimapWaypoints?Path.Combine(v.OutputLayout.MinimapRoot,targetMini):null}))
             {
                 b.AppendLine(d);
                 if(!Directory.Exists(d)) continue;
@@ -178,7 +207,10 @@ namespace MCHostSwitcher.Core
                 }
             }
             foreach(var plan in v.OfflineGeneratableDimensions)
+            {
+                b.AppendLine(plan.WorldDataVersion.ToString());
                 foreach(var r in plan.RegionFiles) b.AppendLine(r.FilePath).AppendLine(File.GetLastWriteTimeUtc(r.FilePath).Ticks.ToString());
+            }
             return NbtReader.Sha256Hex(System.Text.Encoding.UTF8.GetBytes(b.ToString()));
         }
 
@@ -191,6 +223,7 @@ namespace MCHostSwitcher.Core
             {
                 token.ThrowIfCancellationRequested();
                 string name=Path.GetFileName(f);
+                if(Temporary(f) && tx == null) continue;
                 if(IsRegion(f))
                 {
                     if(tx!=null) tx.MoveFile(f,Path.Combine(archive,name));
@@ -207,12 +240,28 @@ namespace MCHostSwitcher.Core
             if(tx!=null) tx.DeleteEmptyDirectory(src);
         }
 
-        public static void CheckPackage(string path, string sourceXaeroRoot, bool includeMinimap)
+        public static void CheckPackage(string path, string sourceXaeroRoot, bool includeMinimap,
+            XaeroLayoutKind? expectedLayout = null)
         {
+            path = WorkspaceLocator.TrimDir(Path.GetFullPath(path));
             BackupPaths.CheckTree(path);
+            bool split = Directory.Exists(Path.Combine(path, "XaeroWorldMap"));
+            bool nested = Directory.Exists(Path.Combine(path, "xaero"));
+            var layout = new XaeroLayout(nested ? Path.Combine(path, "xaero") : path,
+                split ? XaeroLayoutKind.LegacySplit : XaeroLayoutKind.UnifiedModern);
+            if (expectedLayout.HasValue)
+            {
+                bool direct = string.Equals(Path.GetFileName(path), "xaero", StringComparison.OrdinalIgnoreCase);
+                if (expectedLayout.Value != layout.Kind || (!split && direct == nested))
+                    throw new IOException("分享目录与所选导出格式不一致。");
+            }
+            if (!Directory.Exists(layout.WorldMapRoot) || Directory.GetDirectories(path).Any(d =>
+                nested ? Path.GetFileName(d) != "xaero" : d != layout.WorldMapRoot && d != layout.MinimapRoot) ||
+                Directory.GetDirectories(layout.Root).Any(d => d != layout.WorldMapRoot && d != layout.MinimapRoot))
+                throw new IOException("分享目录布局不完整或混合。");
             if(!includeMinimap)
             {
-                if(Directory.Exists(Path.Combine(path,"minimap")) || Directory.Exists(Path.Combine(path,"xaero","minimap")))
+                if(Directory.Exists(layout.MinimapRoot))
                     throw new IOException("未勾选航点时分享目录不应包含 minimap 目录。");
             }
             string srcNorm = string.IsNullOrEmpty(sourceXaeroRoot) ? null : sourceXaeroRoot.TrimEnd('\\','/');
@@ -221,9 +270,26 @@ namespace MCHostSwitcher.Core
             {
                 string name=Path.GetFileName(f);
                 if(f==Path.Combine(path,"使用说明.txt")) continue;
-                if(IsRegion(f) || name==".lock" || name.EndsWith(".xwmc") || name.EndsWith(".outdated")) continue;
-                if(name!="dimension_config.txt" && name!="server_config.txt" && name!="config.txt" && !Regex.IsMatch(name,@"^mw\$-?[0-9]+_1\.txt$"))
-                    throw new IOException("分享目录含未识别的文件："+name);
+                bool map = f.StartsWith(layout.WorldMapRoot + "\\", StringComparison.OrdinalIgnoreCase);
+                string prefix = map ? layout.WorldMapRoot : layout.MinimapRoot;
+                if (!f.StartsWith(prefix + "\\", StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("分享文件位置无效：" + name);
+                string[] parts = f.Substring(prefix.Length + 1).Split('\\');
+                bool config = map
+                    ? (parts.Length == 2 && name == "server_config.txt") || (parts.Length == 3 && name == "dimension_config.txt")
+                    : (parts.Length == 2 && name == "config.txt") || (parts.Length == 3 &&
+                        parts[1].StartsWith("dim%", StringComparison.OrdinalIgnoreCase) &&
+                        Regex.IsMatch(name, @"^mw\$[a-zA-Z,$0-9-]+_1\.txt$"));
+                if (map && parts.Length >= 4 && parts[2].StartsWith("mw$", StringComparison.Ordinal) &&
+                    XaeroNameCodec.ValidId(parts[2].Substring(3)))
+                {
+                    int layer;
+                    int data = parts.Length >= 6 && parts[3] == "caves" && int.TryParse(parts[4], out layer) ? 5 : 3;
+                    if (parts.Length == data + 1 && (IsRegion(f) || name == ".lock")) continue;
+                    if ((name.EndsWith(".xwmc") || name.EndsWith(".outdated")) &&
+                        (parts.Length == data + 1 || Cache.IsMatch(parts[data]))) continue;
+                }
+                if (!config) throw new IOException("分享目录含未识别的文件：" + name);
                 string text = File.ReadAllText(f);
                 if(Regex.IsMatch(text,@"(?<![a-zA-Z0-9_])[a-zA-Z]:\\|(?<=^|[\s""'=])[a-zA-Z]:/|\\\\[^\\\r\n]+\\") ||
                     (srcNorm!=null && (text.IndexOf(srcNorm,StringComparison.OrdinalIgnoreCase)>=0 ||

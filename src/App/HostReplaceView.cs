@@ -29,7 +29,7 @@ namespace MCHostSwitcher.UI
         private readonly Label saveLbl;
         private readonly WideDropDownComboBox worldCombo;
         private readonly Label searchLbl;
-        private readonly TextBox searchText;
+        private readonly ModernTextBox searchText;
         private readonly MaterialButton loadCacheBtn;
         private readonly Panel pillWrap;
         private readonly Label hostInfoLabel;
@@ -50,6 +50,7 @@ namespace MCHostSwitcher.UI
         private readonly MaterialButton syncOnlyBtn;
         private readonly MaterialButton restoreSelfBtn;
         private readonly MaterialButton unbindBtn, advancedBtn;
+        private readonly MaterialButton migratePlayerBtn;
         private bool advanced;
         private bool writing;
         internal Action<bool> SetBusy { get; set; }
@@ -153,11 +154,11 @@ namespace MCHostSwitcher.UI
             searchLbl.Margin = ThemeManager.SPad(0, 0, 6, 0);
             topGrid.Controls.Add(searchLbl, 2, 0);
 
-            searchText = new TextBox();
+            searchText = new ModernTextBox();
             searchText.Font = ThemeManager.BodyFont;
             searchText.Dock = DockStyle.Fill;
             searchText.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-            searchText.Margin = ThemeManager.SPad(0, 2, 10, 2);
+            searchText.Margin = ThemeManager.SPad(0, 1, 10, 1);
             searchText.TextChanged += delegate { PopulatePlayerList(); };
             topGrid.Controls.Add(searchText, 3, 0);
 
@@ -237,19 +238,19 @@ namespace MCHostSwitcher.UI
             playerList.DrawSubItem += OnDrawSubItem;
             playerList.SelectedIndexChanged += delegate { UpdateDetailStrip(); };
 
-            playerList.Columns.Add("玩家名", ThemeManager.S(118));
-            playerList.Columns.Add("UUID 版本", ThemeManager.S(92));
+            playerList.Columns.Add("玩家名", ThemeManager.S(112));
+            playerList.Columns.Add("UUID 类型", ThemeManager.S(126));
             playerList.Columns.Add("等级", ThemeManager.S(58));
-            playerList.Columns.Add("背包条目", ThemeManager.S(84));
-            playerList.Columns.Add("维度", ThemeManager.S(154));
-            playerList.Columns.Add("坐标", ThemeManager.S(144));
-            playerList.Columns.Add("备注", ThemeManager.S(92));
+            playerList.Columns.Add("背包条目", ThemeManager.S(78));
+            playerList.Columns.Add("维度", ThemeManager.S(146));
+            playerList.Columns.Add("坐标", ThemeManager.S(136));
+            playerList.Columns.Add("备注", ThemeManager.S(118));
             playerList.ClientSizeChanged += delegate
             {
                 int width = Math.Max(200, playerList.ClientSize.Width - 4);
                 int[] weights = width < ThemeManager.S(760)
-                    ? new int[] { 16, 15, 14, 13, 15, 13, 14 }
-                    : new int[] { 18, 13, 11, 11, 17, 16, 14 };
+                    ? new int[] { 15, 17, 13, 12, 14, 13, 16 }
+                    : new int[] { 16, 17, 10, 10, 16, 15, 16 };
                 int used = 0;
                 for (int i = 0; i < weights.Length; i++)
                 {
@@ -326,8 +327,16 @@ namespace MCHostSwitcher.UI
             {
                 if (playerList.SelectedItems.Count == 0) return;
                 PlayerRecord rec = (PlayerRecord)playerList.SelectedItems[0].Tag;
-                HostReviewDialog.Confirm(this, "玩家详情", rec.DisplayName + "\n" + rec.EffectiveUuid +
-                    "\n" + detailMetaLabel.Text + "\n\n" + rec.FilePath, "关闭");
+                string detailText =
+                    rec.DisplayName + "\n" +
+                    "UUID：" + rec.EffectiveUuid + "\n" +
+                    "类型：" + (string.IsNullOrEmpty(rec.UuidKindDescription) ? rec.UuidVersionLabel : rec.UuidKindDescription) + "\n" +
+                    "摘要：" + (rec.ParseOk ? HostReplaceService.FormatPlayerSummaryLine(rec.Summary) : rec.Problem) + "\n" +
+                    "进度(advancements)：" + (rec.HasAdvancements ? ("有 (" + rec.AdvancementsPath + ")") : "无") + "\n" +
+                    "统计(stats)：" + (rec.HasStats ? ("有 (" + rec.StatsPath + ")") : "无") +
+                    (rec.HasDuplicateNameMultiUuid ? "\n提示：同一存档内存在同名多UUID角色，请按完整 UUID 核对。" : string.Empty) +
+                    "\n\n玩家文件：" + rec.FilePath;
+                HostReviewDialog.Confirm(this, "玩家详情", detailText, "关闭");
             };
             detailStrip.Controls.Add(detailGrid);
             listLayout.Controls.Add(detailStrip, 0, 1);
@@ -394,6 +403,15 @@ namespace MCHostSwitcher.UI
             restoreSelfBtn.Margin = ThemeManager.SPad(0, 2, 10, 2);
             restoreSelfBtn.Click += delegate { RunHostAction(HostAction.RestoreSelf); };
             actionBtnFlow.Controls.Add(restoreSelfBtn);
+
+            migratePlayerBtn = new MaterialButton();
+            migratePlayerBtn.ButtonStyle = MaterialButtonStyle.Outlined;
+            migratePlayerBtn.Text = "玩家数据转换";
+            migratePlayerBtn.FitWidth(116, 12, 36);
+            migratePlayerBtn.Enabled = false;
+            migratePlayerBtn.Margin = ThemeManager.SPad(0, 2, 0, 2);
+            migratePlayerBtn.Click += delegate { RunPlayerMigrationFlow(); };
+            actionBtnFlow.Controls.Add(migratePlayerBtn);
 
             actionBar.Controls.Add(actionBtnFlow);
             actionBar.Height = replaceBtn.Height + ThemeManager.S(16);
@@ -559,7 +577,7 @@ namespace MCHostSwitcher.UI
             if (WorldInspected != null) WorldInspected(null);
             currentSnapshot = null;
             playerList.Items.Clear();
-            replaceBtn.Enabled = syncOnlyBtn.Enabled = restoreSelfBtn.Enabled = false;
+            replaceBtn.Enabled = syncOnlyBtn.Enabled = restoreSelfBtn.Enabled = migratePlayerBtn.Enabled = false;
             if (clearLog) logBox.Clear();
             UpdateDetailStrip();
         }
@@ -630,6 +648,7 @@ namespace MCHostSwitcher.UI
                 playerList.Items.Clear();
                 replaceBtn.Enabled = false;
                 syncOnlyBtn.Enabled = false;
+                migratePlayerBtn.Enabled = false;
                 foreach (string err in snap.Errors)
                 {
                     AppendLog("✗ " + err, p.Danger, false);
@@ -672,6 +691,7 @@ namespace MCHostSwitcher.UI
 
             PopulatePlayerList();
             restoreSelfBtn.Enabled = snap.NeedsOldHostSyncPrompt && snap.OldHostPlayerDataSummary != null;
+            migratePlayerBtn.Enabled = !writing && snap.Players.Any(role => role.ParseOk);
             bool canSyncOnly = snap.HasPlayerTag && !string.IsNullOrEmpty(snap.HostUuid);
             syncOnlyBtn.Enabled = canSyncOnly && snap.NeedsOldHostSyncPrompt;
             syncOnlyBtn.ButtonStyle = (canSyncOnly && snap.NeedsOldHostSyncPrompt)
@@ -754,6 +774,8 @@ namespace MCHostSwitcher.UI
                 : null;
             replaceBtn.Enabled = !writing && currentSnapshot != null && currentSnapshot.Errors.Count == 0 &&
                 (!currentSnapshot.IsModern || advanced) && sel != null && sel.ParseOk && !sel.IsCurrentHost;
+            migratePlayerBtn.Enabled = !writing && currentSnapshot != null && currentSnapshot.Errors.Count == 0 &&
+                currentSnapshot.Players.Any(role => role.ParseOk);
             detailUuidLabel.Text = sel == null && currentSnapshot != null && currentSnapshot.IsModern
                 ? "当前绑定 UUID：" : "选中玩家 UUID：";
             if (sel == null)
@@ -768,24 +790,23 @@ namespace MCHostSwitcher.UI
                     return;
                 }
                 detailUuidValue.Text = "在上方列表中点选一名玩家查看完整信息";
-                detailMetaLabel.Text = "昵称与 UUID 版本仅供参考。请核对 UUID，背包条目数不等于物品总数。";
+                detailMetaLabel.Text = "点击任意玩家查看 UUID 细分类型说明、进度/统计文件状态及完整路径。";
                 tip.SetToolTip(detailMetaLabel, string.Empty);
                 copyUuidBtn.Enabled = false;
                 return;
             }
 
             detailUuidValue.Text = sel.EffectiveUuid;
-            string meta = string.Format("维度：{0}   |   坐标：{1}   |   文件：{2}",
-                string.IsNullOrEmpty(sel.Dimension) ? "-" : sel.Dimension,
-                sel.FormatPos(),
-                sel.FilePath);
-            if (sel.HasXpLevel) meta = "等级 " + sel.XpLevel + "   |   " + meta;
-            if (!sel.ParseOk) meta = sel.Problem + " " + sel.FilePath;
-            else if (sel.IsCurrentHost) meta = "当前房主角色，无需重复指定。 " + meta;
-            else if (FindSameNameOtherAccounts(currentSnapshot, sel).Count > 0) meta = "存在同名玩家，请核对 UUID。 " + meta;
+            string kindDesc = string.IsNullOrEmpty(sel.UuidKindDescription) ? sel.UuidVersionLabel : sel.UuidKindDescription;
+            string auxState = "进度：" + (sel.HasAdvancements ? "有" : "无") + "  |  统计：" + (sel.HasStats ? "有" : "无");
+            string meta = kindDesc + "   |   " + auxState + "   |   维度：" +
+                (string.IsNullOrEmpty(sel.Dimension) ? "-" : sel.Dimension) + "   |   坐标：" + sel.FormatPos();
+            if (!sel.ParseOk) meta = sel.Problem + "   |   " + auxState + "   |   " + sel.FilePath;
+            else if (sel.HasDuplicateNameMultiUuid) meta = "同名多UUID，请核对完整 UUID。 " + meta;
+            else if (sel.IsCurrentHost) meta = "当前房主角色。 " + meta;
             detailMetaLabel.Text = meta;
-            tip.SetToolTip(detailMetaLabel, meta);
-            tip.SetToolTip(detailUuidValue, sel.EffectiveUuid);
+            tip.SetToolTip(detailMetaLabel, meta + "\n文件：" + sel.FilePath);
+            tip.SetToolTip(detailUuidValue, sel.EffectiveUuid + "\n" + kindDesc);
             copyUuidBtn.Enabled = !string.IsNullOrEmpty(sel.EffectiveUuid);
         }
 
@@ -983,6 +1004,106 @@ namespace MCHostSwitcher.UI
             else if (result.Success && OperationCompleted == null && workspaceChangedCallback != null) workspaceChangedCallback();
         }
 
+        private async void RunPlayerMigrationFlow()
+        {
+            WorldHostSnapshot s = currentSnapshot;
+            if (writing || s == null || s.Errors.Count != 0) return;
+            if (!s.Players.Any(p => p.ParseOk))
+            {
+                ShowToast("当前世界没有可用的玩家角色文件", PillVariant.Warning);
+                return;
+            }
+            if (WorkspaceLocator.IsMinecraftJavaRunning() &&
+                MessageBox.Show(this, "检测到 Java 游戏进程。迁移玩家数据前请先退出游戏。确认该世界未使用并继续？",
+                    "检查游戏占用", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+
+            PlayerRecord selected = playerList.SelectedItems.Count == 1
+                ? playerList.SelectedItems[0].Tag as PlayerRecord
+                : null;
+            if (selected != null && !selected.ParseOk) selected = null;
+
+            PlayerRecord chosenSource;
+            string targetUuid;
+            bool removeSource;
+            PlayerRecord matchedTarget;
+            using (PlayerMigrateDialog dlg = new PlayerMigrateDialog(s, selected))
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                chosenSource = dlg.SelectedSource;
+                targetUuid = dlg.TargetUuid;
+                removeSource = dlg.RemoveSourceFiles;
+                matchedTarget = dlg.MatchedExistingTarget;
+            }
+            if (s != currentSnapshot || chosenSource == null || string.IsNullOrEmpty(targetUuid)) return;
+
+            StringBuilder plan = new StringBuilder();
+            plan.AppendLine("存档：" + s.WorldName + "（" + (s.IsModern ? "MC 26.1+ players/" : "传统 playerdata/") + "）");
+            plan.AppendLine();
+            plan.AppendLine("源玩家：" + chosenSource.DisplayName + "   " + chosenSource.FileUuid);
+            plan.AppendLine("源类型：" + (string.IsNullOrEmpty(chosenSource.UuidKindDescription) ? chosenSource.UuidVersionLabel : chosenSource.UuidKindDescription));
+            plan.AppendLine("源摘要：" + HostReplaceService.FormatPlayerSummaryLine(chosenSource.Summary));
+            plan.AppendLine("源关联：进度(advancements) " + (chosenSource.HasAdvancements ? "有" : "无") + "  |  统计(stats) " + (chosenSource.HasStats ? "有" : "无"));
+            plan.AppendLine();
+            plan.AppendLine("目标 UUID：" + targetUuid + (matchedTarget != null ? "（覆盖已有角色：" + matchedTarget.DisplayName + "）" : "（新建目标角色）"));
+            if (matchedTarget != null && matchedTarget.ParseOk)
+            {
+                plan.AppendLine("原目标摘要：" + HostReplaceService.FormatPlayerSummaryLine(matchedTarget.Summary));
+            }
+            plan.AppendLine();
+            plan.AppendLine("迁移模式：" + (removeSource ? "迁移并校验通过后移除源角色文件" : "默认复制迁移（完整保留源角色文件）"));
+            plan.AppendLine("同步范围：复制并精准改写 .dat 内部 UUID，全量同步 advancements 与 stats（源缺失时自动备份并清理目标旧残留）。");
+            plan.AppendLine("安全保障：写入前自动完整备份所有涉及的原件，完成后可在「备份管理与还原」一键无损撤销。");
+
+            if (!HostReviewDialog.Confirm(this, "确认执行玩家数据转换", plan.ToString(), "备份并执行迁移") || s != currentSnapshot)
+                return;
+
+            PlayerMigrateOptions opts = new PlayerMigrateOptions
+            {
+                WorldDir = s.WorldDir,
+                SourcePlayerFilePath = chosenSource.FilePath,
+                TargetUuid = targetUuid,
+                RemoveSourceFiles = removeSource,
+                Preview = s,
+                Workspace = workspace
+            };
+
+            writing = true;
+            Enabled = false;
+            if (SetBusy != null) SetBusy(true);
+            PlayerMigrateResult result;
+            try
+            {
+                hostInfoLabel.Text = "正在备份、转换玩家数据并回读校验…";
+                Refresh();
+                result = await System.Threading.Tasks.Task.Run(() => hostService.ExecutePlayerMigration(opts));
+            }
+            finally
+            {
+                writing = false;
+                Enabled = true;
+                if (SetBusy != null) SetBusy(false);
+            }
+
+            logBox.Clear();
+            foreach (string line in result.Log)
+            {
+                AppendLog(line, result.Success ? ThemeManager.Current.TextPrimary : ThemeManager.Current.Danger, false);
+            }
+            if (result.Success && result.Verified)
+            {
+                AppendLog("玩家数据转换完成并已通过校验。", ThemeManager.Current.Success, true);
+                HostReviewDialog.CompleteMigration(this, s.WorldDir, result);
+                if (workspaceChangedCallback != null) workspaceChangedCallback();
+            }
+            else
+            {
+                MessageBox.Show(this, string.Join("\n", result.Log.ToArray()), "玩家数据转换未完成",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            InspectSelectedWorldAsync(false);
+        }
+
         private void LoadManualUserCacheFlow()
         {
             using (OpenFileDialog dlg = new OpenFileDialog())
@@ -1074,6 +1195,9 @@ namespace MCHostSwitcher.UI
             if (e.ColumnIndex == 1 && rec != null)
             {
                 PillVariant pv = PillVariant.Neutral;
+                if (rec.UuidKind == UuidKind.OnlineOrRandomV4) pv = PillVariant.Success;
+                else if (rec.UuidKind == UuidKind.StandardOfflineV3) pv = PillVariant.Info;
+                else if (rec.UuidKind == UuidKind.Pcl2OfflineV3) pv = PillVariant.Warning;
                 Color pillBg, pillFg;
                 StatusPill.ResolveColors(p, pv, out pillBg, out pillFg);
 
@@ -1096,6 +1220,7 @@ namespace MCHostSwitcher.UI
             Color fg = p.TextPrimary;
             if (e.ColumnIndex == 6 && rec != null && !rec.ParseOk) fg = p.Danger;
             else if (e.ColumnIndex == 6 && rec != null && rec.IsCurrentHost) fg = p.Primary;
+            else if (e.ColumnIndex == 6 && rec != null && rec.HasDuplicateNameMultiUuid) fg = p.Warning;
             else if (e.ColumnIndex >= 2 && e.ColumnIndex <= 5) fg = p.TextSecondary;
 
             int pad = ThemeManager.S(8);
@@ -1138,8 +1263,7 @@ namespace MCHostSwitcher.UI
             pillWrap.BackColor = tFill;
             if (pillWrap.Parent != null) pillWrap.Parent.BackColor = tFill;
             worldCombo.ApplyTheme(palette);
-            searchText.BackColor = palette.InputBg;
-            searchText.ForeColor = palette.TextPrimary;
+            searchText.ApplyTheme(palette);
             loadCacheBtn.ApplyTheme(palette);
             syncStatusPill.ApplyTheme(palette);
 
@@ -1148,6 +1272,7 @@ namespace MCHostSwitcher.UI
             foreach (Control c in listCard.Controls) c.BackColor = lFill;
             playerList.BackColor = palette.SurfaceBg;
             playerList.ForeColor = palette.TextPrimary;
+            ThemeManager.ApplyControlTheme(playerList, palette.IsDark ? "DarkMode_Explorer" : "Explorer");
             playerList.Invalidate();
 
             detailStrip.ApplyTheme(palette);
@@ -1168,6 +1293,7 @@ namespace MCHostSwitcher.UI
             replaceBtn.ApplyTheme(palette);
             syncOnlyBtn.ApplyTheme(palette);
             restoreSelfBtn.ApplyTheme(palette);
+            migratePlayerBtn.ApplyTheme(palette);
 
             logCard.ApplyTheme(palette);
             Color lgFill = logCard.GetEffectiveFillColor(palette);
@@ -1179,6 +1305,7 @@ namespace MCHostSwitcher.UI
             clearLogBtn.ApplyTheme(palette);
             logBox.BackColor = palette.SurfaceBg;
             logBox.ForeColor = palette.TextPrimary;
+            ThemeManager.ApplyControlTheme(logBox, palette.IsDark ? "DarkMode_Explorer" : "Explorer");
         }
     }
 }

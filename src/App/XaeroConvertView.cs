@@ -21,6 +21,22 @@ namespace MCHostSwitcher.UI
         private readonly ToolTip tip;
 
         private WorkspaceContext workspace;
+        private List<string> localWorlds;
+        private readonly TableLayoutPanel layoutRow;
+        internal readonly WideDropDownComboBox LayoutChoice = new WideDropDownComboBox();
+        private readonly TableLayoutPanel mwRows = new TableLayoutPanel();
+        internal readonly Dictionary<string, WideDropDownComboBox> MwChoices = new Dictionary<string, WideDropDownComboBox>();
+        private XaeroLayoutKind? SelectedLayout
+        {
+            get
+            {
+                if (workspace == null || workspace.Layout == null) return null;
+                if (workspace.Layout.Kind != XaeroLayoutKind.MixedConflict) return workspace.Layout.Kind;
+                if (LayoutChoice.SelectedIndex == 1) return XaeroLayoutKind.UnifiedModern;
+                if (LayoutChoice.SelectedIndex == 2) return XaeroLayoutKind.LegacySplit;
+                return null;
+            }
+        }
         private List<MultiplayerTemplate> currentTemplates = new List<MultiplayerTemplate>();
         private string latestBackupPath;
         private bool suppressInvalidation;
@@ -45,7 +61,7 @@ namespace MCHostSwitcher.UI
         private readonly RadioButton g2gRadio;
         private readonly TableLayoutPanel serverRow;
         private readonly Label serverLbl;
-        private readonly TextBox serverText;
+        private readonly ModernTextBox serverText;
         private readonly TableLayoutPanel targetRow;
         private readonly Label targetLbl;
         private readonly WideDropDownComboBox targetCombo;
@@ -58,8 +74,10 @@ namespace MCHostSwitcher.UI
 
         private readonly CheckBox replaceExistingCheck;
         private readonly TableLayoutPanel exportRow;
+        private readonly TableLayoutPanel exportLayoutRow;
+        internal readonly WideDropDownComboBox ExportLayoutChoice = new WideDropDownComboBox();
         private readonly Label customExportLabel;
-        private readonly TextBox customExportText;
+        private readonly ModernTextBox customExportText;
         private readonly MaterialButton customExportBrowseBtn;
         private readonly Label directionHintLabel;
 
@@ -71,7 +89,7 @@ namespace MCHostSwitcher.UI
         private readonly WideDropDownComboBox templateCombo;
         private readonly TableLayoutPanel worldIdRow;
         private readonly Label worldIdLbl;
-        private readonly TextBox worldIdText;
+        private readonly ModernTextBox worldIdText;
         private readonly StatusPill worldIdPill;
         private readonly FlowLayoutPanel wpRow;
         private readonly CheckBox includeMinimapCheck;
@@ -97,6 +115,7 @@ namespace MCHostSwitcher.UI
         private readonly MaterialButton offlineSelectAllBtn;
         private readonly MaterialButton offlineInvertBtn;
         private readonly StatusPill offlineCountPill;
+        private readonly RoundedCardPanel offlineDimWrap;
         private readonly CheckedListBox offlineDimList;
 
         private readonly RoundedCardPanel previewCard;
@@ -257,6 +276,32 @@ namespace MCHostSwitcher.UI
 
             int labelColW = ThemeManager.S(96);
 
+            layoutRow = MakeLabeledRow(labelColW);
+            layoutRow.Controls.Add(MakeRowLabel("地图布局", true), 0, 0);
+            LayoutChoice.Dock = DockStyle.Fill;
+            LayoutChoice.DropDownStyle = ComboBoxStyle.DropDownList;
+            LayoutChoice.Items.AddRange(new object[] { "混合冲突，请选择读写布局", "统一目录 · xaero", "经典双根 · XaeroWorldMap + XaeroWaypoints" });
+            LayoutChoice.SelectedIndex = 0;
+            LayoutChoice.SelectedIndexChanged += delegate
+            {
+                if (suppressInvalidation || workspace == null) return;
+                InvalidatePlan();
+                previewBox.Clear();
+                try
+                {
+                    LoadWorkspace(workspace, localWorlds, xaeroService.GetSaveNames(workspace.XaeroRoot, SelectedLayout),
+                        XaeroTemplateScanner.ScanMultiplayerTemplates(workspace.XaeroRoot, workspace.ServersDatPath, SelectedLayout));
+                }
+                catch (Exception ex)
+                {
+                    checkBtn.Enabled = false;
+                    ShowToast(ex.Message, PillVariant.Warning);
+                }
+            };
+            layoutRow.Controls.Add(LayoutChoice, 1, 0);
+            layoutRow.Visible = false;
+            basicGrid.Controls.Add(layoutRow);
+
             // Row: Source save
             TableLayoutPanel saveRow = MakeLabeledRow(labelColW);
             saveLbl = MakeRowLabel("源存档", true);
@@ -280,6 +325,13 @@ namespace MCHostSwitcher.UI
             };
             saveRow.Controls.Add(saveCombo, 1, 0);
             basicGrid.Controls.Add(saveRow);
+            mwRows.Dock = DockStyle.Top;
+            mwRows.AutoSize = true;
+            mwRows.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            mwRows.ColumnCount = 1;
+            mwRows.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            mwRows.Visible = false;
+            basicGrid.Controls.Add(mwRows);
 
             // Row: Direction radios (wrap-friendly, tight top alignment)
             dirRow = MakeLabeledRow(labelColW);
@@ -295,7 +347,7 @@ namespace MCHostSwitcher.UI
             dirFlow.WrapContents = true;
             dirFlow.Margin = new Padding(0);
 
-            h2gRadio = new RadioButton();
+            h2gRadio = new ModernRadioButton();
             h2gRadio.Text = "主机 → 从机";
             h2gRadio.Font = ThemeManager.BodyFont;
             h2gRadio.AutoSize = true;
@@ -304,7 +356,7 @@ namespace MCHostSwitcher.UI
             h2gRadio.CheckedChanged += delegate { if (h2gRadio.Checked) DirectionChanged(); };
             dirFlow.Controls.Add(h2gRadio);
 
-            g2hRadio = new RadioButton();
+            g2hRadio = new ModernRadioButton();
             g2hRadio.Text = "从机 → 主机";
             g2hRadio.Font = ThemeManager.BodyFont;
             g2hRadio.AutoSize = true;
@@ -312,7 +364,7 @@ namespace MCHostSwitcher.UI
             g2hRadio.CheckedChanged += delegate { if (g2hRadio.Checked) DirectionChanged(); };
             dirFlow.Controls.Add(g2hRadio);
 
-            g2gRadio = new RadioButton();
+            g2gRadio = new ModernRadioButton();
             g2gRadio.Text = "从机换服迁移";
             g2gRadio.Font = ThemeManager.BodyFont;
             g2gRadio.AutoSize = true;
@@ -328,12 +380,13 @@ namespace MCHostSwitcher.UI
             serverLbl = MakeRowLabel("服务器地址", true);
             serverRow.Controls.Add(serverLbl, 0, 0);
 
-            serverText = new TextBox();
+            serverText = new ModernTextBox();
             serverText.Font = ThemeManager.MonoFont;
             serverText.Dock = DockStyle.Fill;
             serverText.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-            serverText.Margin = ThemeManager.SPad(0, 4, 0, 4);
+            serverText.Margin = ThemeManager.SPad(0, 2, 0, 2);
             tip.SetToolTip(serverText, "支持直接粘贴 IP:端口 或 IPv6 地址，工具会自动去掉端口并清理格式");
+            tip.SetToolTip(serverText.InnerTextBox, "支持直接粘贴 IP:端口 或 IPv6 地址，工具会自动去掉端口并清理格式");
             serverText.TextChanged += delegate { InvalidatePlan(); };
             serverRow.Controls.Add(serverText, 1, 0);
             basicGrid.Controls.Add(serverRow);
@@ -368,7 +421,7 @@ namespace MCHostSwitcher.UI
             outputFlow.WrapContents = false;
             outputFlow.Margin = new Padding(0);
 
-            copyOutputRadio = new CheckBox();
+            copyOutputRadio = new ModernCheckBox();
             copyOutputRadio.Text = "保留原地图（推荐）";
             copyOutputRadio.Font = ThemeManager.BodyFont;
             copyOutputRadio.AutoSize = true;
@@ -379,7 +432,7 @@ namespace MCHostSwitcher.UI
 
 
 
-            replaceExistingCheck = new CheckBox();
+            replaceExistingCheck = new ModernCheckBox();
             replaceExistingCheck.Text = "备份并替换已有目标（不合并）";
             replaceExistingCheck.Font = ThemeManager.BodyFont;
             replaceExistingCheck.AutoSize = true;
@@ -420,11 +473,11 @@ namespace MCHostSwitcher.UI
             exportPathGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             exportPathGrid.Margin = new Padding(0);
 
-            customExportText = new TextBox();
+            customExportText = new ModernTextBox();
             customExportText.Font = ThemeManager.MonoFont;
             customExportText.Dock = DockStyle.Fill;
             customExportText.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-            customExportText.Margin = ThemeManager.SPad(0, 2, 8, 2);
+            customExportText.Margin = ThemeManager.SPad(0, 1, 8, 1);
             customExportText.TextChanged += delegate { InvalidatePlan(); };
             exportPathGrid.Controls.Add(customExportText, 0, 0);
 
@@ -466,6 +519,16 @@ namespace MCHostSwitcher.UI
 
             int advLabelW = ThemeManager.S(100);
 
+            exportLayoutRow = MakeLabeledRow(ThemeManager.S(120));
+            exportLayoutRow.Controls.Add(MakeRowLabel("分享包导出格式", false), 0, 0);
+            ExportLayoutChoice.DropDownStyle = ComboBoxStyle.DropDownList;
+            ExportLayoutChoice.Dock = DockStyle.Fill;
+            ExportLayoutChoice.Items.AddRange(new object[] { "跟随源布局", "统一目录 · xaero", "经典双根 · XaeroWorldMap + XaeroWaypoints" });
+            ExportLayoutChoice.SelectedIndex = 0;
+            ExportLayoutChoice.SelectedIndexChanged += delegate { UpdateAdvancedSummary(); InvalidatePlan(); };
+            exportLayoutRow.Controls.Add(ExportLayoutChoice, 1, 0);
+            advGrid.Controls.Add(exportLayoutRow);
+
             // Template quick fill
             tplRow = MakeLabeledRow(advLabelW);
             tplLbl = MakeRowLabel("快捷填模板", false);
@@ -496,11 +559,11 @@ namespace MCHostSwitcher.UI
             worldIdLbl = MakeRowLabel("世界 ID", false);
             worldIdRow.Controls.Add(worldIdLbl, 0, 0);
 
-            worldIdText = new TextBox();
+            worldIdText = new ModernTextBox();
             worldIdText.Font = ThemeManager.MonoFont;
             worldIdText.Dock = DockStyle.Fill;
             worldIdText.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-            worldIdText.Margin = ThemeManager.SPad(0, 2, 8, 2);
+            worldIdText.Margin = ThemeManager.SPad(0, 1, 8, 1);
             worldIdText.TextChanged += delegate { UpdateAdvancedSummary(); InvalidatePlan(); };
             worldIdRow.Controls.Add(worldIdText, 1, 0);
 
@@ -522,7 +585,7 @@ namespace MCHostSwitcher.UI
             wpRow.WrapContents = false;
             wpRow.Margin = ThemeManager.SPad(0, 2, 0, 6);
 
-            includeMinimapCheck = new CheckBox();
+            includeMinimapCheck = new ModernCheckBox();
             includeMinimapCheck.Text = "包含 minimap 路径点（不勾则只处理大地图）";
             includeMinimapCheck.Font = ThemeManager.BodyFont;
             includeMinimapCheck.AutoSize = true;
@@ -536,7 +599,7 @@ namespace MCHostSwitcher.UI
             };
             wpRow.Controls.Add(includeMinimapCheck);
 
-            filterDeathCheck = new CheckBox();
+            filterDeathCheck = new ModernCheckBox();
             filterDeathCheck.Text = "过滤自动死亡点（保留自己标的航点）";
             filterDeathCheck.Font = ThemeManager.BodyFont;
             filterDeathCheck.AutoSize = true;
@@ -557,7 +620,7 @@ namespace MCHostSwitcher.UI
             offlineRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             offlineRow.Margin = ThemeManager.SPad(0, 2, 0, 2);
 
-            offlineMcaCheck = new CheckBox();
+            offlineMcaCheck = new ModernCheckBox();
             offlineMcaCheck.Text = "从存档离线补图（.mca）";
             offlineMcaCheck.Font = ThemeManager.BodyFont;
             offlineMcaCheck.AutoSize = true;
@@ -711,17 +774,23 @@ namespace MCHostSwitcher.UI
             offlineDimTitle.BringToFront();
             offGrid.Controls.Add(offHead, 0, 0);
 
+            offlineDimWrap = new RoundedCardPanel();
+            offlineDimWrap.Dock = DockStyle.Fill;
+            offlineDimWrap.Radius = 8;
+            offlineDimWrap.Padding = ThemeManager.SPad(6, 4, 6, 4);
+            offlineDimWrap.Margin = ThemeManager.SPad(0, 6, 0, 0);
+
             offlineDimList = new CheckedListBox();
             offlineDimList.Dock = DockStyle.Fill;
             offlineDimList.CheckOnClick = true;
             offlineDimList.IntegralHeight = false;
             offlineDimList.HorizontalScrollbar = true;
-            offlineDimList.BorderStyle = BorderStyle.FixedSingle;
+            offlineDimList.BorderStyle = BorderStyle.None;
             offlineDimList.Font = ThemeManager.MonoFont;
-            offlineDimList.Margin = ThemeManager.SPad(0, 6, 0, 0);
             offlineDimList.ItemCheck += OnOfflineDimItemCheck;
             offlineDimList.MouseMove += OnOfflineDimListMouseMove;
-            offGrid.Controls.Add(offlineDimList, 0, 1);
+            offlineDimWrap.Controls.Add(offlineDimList);
+            offGrid.Controls.Add(offlineDimWrap, 0, 1);
 
             offlineDimCard.Controls.Add(offGrid);
             rightLayout.Controls.Add(offlineDimCard, 0, 0);
@@ -914,12 +983,18 @@ namespace MCHostSwitcher.UI
         {
             bool changed=workspace!=ctx;
             workspace = ctx ?? new WorkspaceContext();
+            localWorlds = worldPaths;
+            basicCardTitle.Text = "基本设置 · " + workspace.LayoutLabel;
+            bool mixed = workspace.Layout != null && workspace.Layout.Kind == XaeroLayoutKind.MixedConflict;
+            layoutRow.Visible = mixed;
             currentTemplates = templates ?? new List<MultiplayerTemplate>();
 
             suppressInvalidation = true;
+            if (changed || (mixed && (xaeroSaves == null || xaeroSaves.Length == 0))) LayoutChoice.SelectedIndex = 0;
             if(changed)
             {
                 customExportText.Clear();
+                ExportLayoutChoice.SelectedIndex = 0;
                 serverText.Clear();
                 copyOutputRadio.Checked=true;
                 targetCombo.Text="";
@@ -990,11 +1065,19 @@ namespace MCHostSwitcher.UI
             suppressInvalidation = false;
 
             startBtn.Enabled = false;
-            checkBtn.Enabled = workspace.HasXaero;
+            checkBtn.Enabled = workspace.HasXaero && (!mixed || SelectedLayout.HasValue);
+            if (mixed && !SelectedLayout.HasValue)
+            {
+                previewBox.Clear();
+                statusLabel.Text = "请先选择布局";
+                AppendLog("两套地图均有数据，请先选择读写布局。", ThemeManager.Current.Warning, true);
+            }
+            if (!string.IsNullOrEmpty(workspace.XaeroNotice))
+                AppendLog(workspace.XaeroNotice, ThemeManager.Current.Warning, true);
             UpdateAdvancedSummary();
             if (!workspace.HasXaero)
             {
-                statusLabel.Text = "当前目录没有 xaero\\ 文件夹";
+                statusLabel.Text = "未找到可用地图";
                 statusLabel.ForeColor = ThemeManager.Current.Warning;
             }
         }
@@ -1040,6 +1123,7 @@ namespace MCHostSwitcher.UI
             bool prev=suppressInvalidation;
             suppressInvalidation=true;
             preview=null;
+            ShowMultiworldChoices(null, null);
             worldSaveCombo.SelectedIndex=-1;
             worldSaveCombo.Text="";
             worldIdText.Clear();
@@ -1067,6 +1151,7 @@ namespace MCHostSwitcher.UI
             else
             {
                 int i=saveCombo.Items.IndexOf(Path.GetFileName(path));
+                if (i < 0) i = saveCombo.Items.IndexOf(XaeroNameCodec.EncodeWorldFolderName(Path.GetFileName(path)));
                 saveCombo.SelectedIndex=i;
                 if(i<0) ShowToast("找不到同名地图，请核对源地图",PillVariant.Warning);
             }
@@ -1144,7 +1229,7 @@ namespace MCHostSwitcher.UI
         private void UpdateOfflineState()
         {
             bool enabled = h2gRadio.Checked && offlineMcaCheck.Checked;
-            worldSaveLbl.Enabled = enabled;
+            worldSaveLbl.ForeColor = enabled ? ThemeManager.Current.TextSecondary : ThemeManager.Current.DisabledText;
             worldSaveCombo.Enabled = enabled;
             worldSaveBrowseBtn.Enabled = enabled;
             if (!enabled)
@@ -1160,6 +1245,7 @@ namespace MCHostSwitcher.UI
         {
             bool isCopy = copyOutputRadio.Checked;
             exportRow.Visible=sharing;
+            exportLayoutRow.Visible = sharing && h2gRadio.Checked && isCopy;
             if(sharing) directionHintLabel.Text="将保留原图。分享航点会包含坐标，可在进阶选项关闭。";
             else if(!isCopy) directionHintLabel.Text="原地移动会移走源地图，备份只覆盖本次改动。";
             else directionHintLabel.Text=g2gRadio.Checked?"同一世界换地址时，目标世界 ID 留空。":"保留源图，另建目标目录，需要额外磁盘空间。";
@@ -1177,6 +1263,7 @@ namespace MCHostSwitcher.UI
                 else if (g2gRadio.Checked) parts.Add("沿用原 ID");
                 else parts.Add("缺世界 ID");
             }
+            if (sharing) parts.Add(ExportLayoutChoice.Text.Split('·')[0].Trim());
             if (!includeMinimapCheck.Checked) parts.Add("不含航点");
             else if (filterDeathCheck.Checked) parts.Add("过滤死亡点");
             else parts.Add("含航点");
@@ -1204,7 +1291,7 @@ namespace MCHostSwitcher.UI
                 string saveName = saveCombo.Text.Trim();
                 if (!string.IsNullOrEmpty(saveName))
                 {
-                    saveDir = Path.Combine(workspace.SavesRoot, saveName);
+                    saveDir = XaeroNameCodec.FindSave(workspace.SavesRoot, saveName);
                 }
             }
 
@@ -1242,7 +1329,7 @@ namespace MCHostSwitcher.UI
             string candidate = null;
             if (!string.IsNullOrEmpty(workspace.SavesRoot))
             {
-                string p = Path.Combine(workspace.SavesRoot, saveName);
+                string p = XaeroNameCodec.FindSave(workspace.SavesRoot, saveName);
                 if (Directory.Exists(p)) candidate = p;
             }
             else if (!string.IsNullOrEmpty(workspace.StandaloneSavePath) &&
@@ -1279,7 +1366,7 @@ namespace MCHostSwitcher.UI
         {
             using (FolderBrowserDialog dlg = new FolderBrowserDialog())
             {
-                dlg.Description = "选一个空目录来放分享包（里面会生成 xaero\\ 和使用说明）";
+                dlg.Description = "请选择空文件夹，工具将按所选导出格式生成地图和使用说明";
                 if (!string.IsNullOrEmpty(customExportText.Text) && Directory.Exists(customExportText.Text))
                     dlg.SelectedPath = customExportText.Text;
                 if (dlg.ShowDialog(this) == DialogResult.OK)
@@ -1451,10 +1538,41 @@ namespace MCHostSwitcher.UI
             RunPreflight();
         }
 
+        private void ShowMultiworldChoices(ValidationResult v, ConversionOptions options)
+        {
+            MwChoices.Clear();
+            while (mwRows.Controls.Count > 0) mwRows.Controls[0].Dispose();
+            mwRows.Visible = v != null && v.Choices.Count > 0;
+            if (v == null) return;
+            foreach (var pair in v.Choices)
+            {
+                var row = MakeLabeledRow(ThemeManager.S(96));
+                var label = MakeRowLabel(pair.Key, true);
+                label.MaximumSize = new Size(ThemeManager.S(90), 0);
+                row.Controls.Add(label, 0, 0);
+                var combo = new WideDropDownComboBox { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList };
+                combo.Items.Add("请选择此维度的源地图");
+                foreach (string id in pair.Value) combo.Items.Add("mw$" + id);
+                string selected;
+                combo.SelectedIndex = options.SelectedMultiworlds.TryGetValue(pair.Key, out selected)
+                    ? Math.Max(0, combo.Items.IndexOf("mw$" + selected)) : 0;
+                combo.SelectedIndexChanged += delegate { InvalidatePlan(); };
+                MwChoices.Add(pair.Key, combo);
+                row.Controls.Add(combo, 1, 0);
+                mwRows.Controls.Add(row);
+                combo.UpdateDropDownWidth();
+                combo.ApplyTheme(ThemeManager.Current);
+            }
+            ApplySurfaceRecursive(mwRows, basicCard.BackColor, ThemeManager.Current);
+        }
+
         private ConversionOptions BuildOptions()
         {
             ConversionOptions options = new ConversionOptions();
             options.XaeroRoot = workspace != null ? workspace.XaeroRoot : string.Empty;
+            options.TargetLayout = SelectedLayout;
+            foreach (var pair in MwChoices)
+                if (pair.Value.SelectedIndex > 0) options.SelectedMultiworlds[pair.Key] = pair.Value.Text.Substring(3);
             options.SaveName = saveCombo.Text.Trim();
             options.Direction = CurrentDirection();
             options.WorldId = worldIdText.Text.Trim();
@@ -1469,6 +1587,11 @@ namespace MCHostSwitcher.UI
             options.CustomExportXaeroRoot = sharing
                 ? customExportText.Text.Trim()
                 : null;
+            if (sharing && h2gRadio.Checked && copyOutputRadio.Checked)
+            {
+                if (ExportLayoutChoice.SelectedIndex == 1) options.ExportLayoutOverride = XaeroLayoutKind.UnifiedModern;
+                if (ExportLayoutChoice.SelectedIndex == 2) options.ExportLayoutOverride = XaeroLayoutKind.LegacySplit;
+            }
             options.IncludeMinimapWaypoints = includeMinimapCheck.Checked;
             options.FilterDeathWaypoints = includeMinimapCheck.Checked && filterDeathCheck.Checked;
             options.SelectedOfflineDimensions = userSelectedOfflineDims != null
@@ -1501,6 +1624,7 @@ namespace MCHostSwitcher.UI
                 if(!IsDisposed) SetBusy(false);
             }
             if(IsDisposed) return;
+            ShowMultiworldChoices(v, options);
             preview=v;
             SyncOfflineDimChecklist(v);
 
@@ -1512,9 +1636,9 @@ namespace MCHostSwitcher.UI
             if (!string.IsNullOrEmpty(v.DetectedWorldId))
                 AppendLog("检测到世界 ID：" + v.DetectedWorldId, p.TextPrimary, false);
             if (!string.IsNullOrEmpty(v.ExportPackageRoot))
-                AppendLog("导出分享包：" + v.ExportPackageRoot + "（含标准 xaero\\ 和使用说明）", p.Primary, false);
+                AppendLog("导出分享包：" + v.ExportPackageRoot + "（" + v.OutputLayout.Label + "，含使用说明）", p.Primary, false);
             if (!string.IsNullOrEmpty(v.ResolvedWorldSaveDir))
-                AppendLog("离线存档源：" + v.ResolvedWorldSaveDir, p.TextSecondary, false);
+                AppendLog("匹配存档：" + v.ResolvedWorldSaveDir, p.TextSecondary, false);
             foreach (string detail in v.Details)
                 AppendLog("• " + detail, p.TextSecondary, false);
 
@@ -1620,8 +1744,12 @@ namespace MCHostSwitcher.UI
             bool partial = v.IncompleteDimensions.Count > 0;
             StringBuilder msg = new StringBuilder();
             msg.AppendLine("源地图："+options.SaveName);
-            msg.AppendLine("目标："+Path.Combine(v.EffectiveOutputXaeroRoot,"world-map",v.TargetSaveName));
+            msg.AppendLine("目标："+Path.Combine(v.OutputLayout.WorldMapRoot,v.TargetSaveName));
+            msg.AppendLine("布局：" + v.OutputLayout.Label);
             msg.AppendLine("世界 ID："+v.EffectiveWorldId);
+            foreach (var pair in v.Multiworlds)
+                if (v.Choices.ContainsKey(pair.Key) || v.DetectedWorldId != pair.Value)
+                    msg.AppendLine(pair.Key + " 选用 mw$" + pair.Value);
             if(!string.IsNullOrEmpty(options.WorldSaveDir)) msg.AppendLine("读取存档："+options.WorldSaveDir);
             if(sharing) msg.AppendLine(options.IncludeMinimapWaypoints?"分享包含自定义航点及坐标。":"不含航点。");
             if(!copyOutputRadio.Checked) msg.AppendLine("原地操作会移走源地图。");
@@ -1788,6 +1916,9 @@ namespace MCHostSwitcher.UI
 
         private void SetBusy(bool busy)
         {
+            LayoutChoice.Enabled = !busy;
+            ExportLayoutChoice.Enabled = !busy;
+            mwRows.Enabled = !busy;
             saveCombo.Enabled = !busy;
             h2gRadio.Enabled = !busy;
             g2hRadio.Enabled = !busy;
@@ -1806,7 +1937,7 @@ namespace MCHostSwitcher.UI
             offlineInvertBtn.Enabled = !busy;
             if (busy)
             {
-                worldSaveLbl.Enabled = false;
+                worldSaveLbl.ForeColor = ThemeManager.Current.DisabledText;
                 worldSaveCombo.Enabled = false;
                 worldSaveBrowseBtn.Enabled = false;
                 customExportText.Enabled = false;
@@ -1869,20 +2000,29 @@ namespace MCHostSwitcher.UI
             advancedCard.ApplyTheme(palette);
             Color aFill = advancedCard.GetEffectiveFillColor(palette);
             ApplySurfaceRecursive(advancedCard.BodyPanel, aFill, palette);
+            worldSaveLbl.ForeColor = worldSaveCombo.Enabled ? palette.TextSecondary : palette.DisabledText;
 
             offlineDimCard.ApplyTheme(palette);
             Color oFill = offlineDimCard.GetEffectiveFillColor(palette);
             ApplySurfaceRecursive(offlineDimCard, oFill, palette);
+            offlineDimWrap.CustomFillOverride = palette.InputBg;
+            offlineDimWrap.CustomBorderOverride = palette.InputBorder;
+            offlineDimWrap.ApplyTheme(palette);
             offlineDimList.BackColor = palette.InputBg;
             offlineDimList.ForeColor = palette.TextPrimary;
+            ThemeManager.ApplyControlTheme(offlineDimList, palette.IsDark ? "DarkMode_Explorer" : "Explorer");
 
             previewCard.ApplyTheme(palette);
             Color pFill = previewCard.GetEffectiveFillColor(palette);
             ApplySurfaceRecursive(previewCard, pFill, palette);
             previewBox.BackColor = palette.SurfaceBg;
             previewBox.ForeColor = palette.TextPrimary;
+            ThemeManager.ApplyControlTheme(previewBox, palette.IsDark ? "DarkMode_Explorer" : "Explorer");
             statusLabel.ForeColor = palette.TextSecondary;
 
+            LayoutChoice.ApplyTheme(palette);
+            ExportLayoutChoice.ApplyTheme(palette);
+            foreach (var combo in MwChoices.Values) combo.ApplyTheme(palette);
             saveCombo.ApplyTheme(palette);
             targetCombo.ApplyTheme(palette);
             templateCombo.ApplyTheme(palette);
@@ -1913,20 +2053,26 @@ namespace MCHostSwitcher.UI
             {
                 if (c is StatusPill || c is MaterialButton || c is SmoothProgressBar || c is WideDropDownComboBox)
                     continue;
+                if (c is ModernTextBox)
+                {
+                    ((ModernTextBox)c).ApplyTheme(p);
+                    continue;
+                }
                 if (c is TextBox)
                 {
                     c.BackColor = p.InputBg;
                     c.ForeColor = p.TextPrimary;
                     continue;
                 }
-                if (c is RichTextBox || c is CheckedListBox)
+                if (c is RichTextBox || c is CheckedListBox || c is RoundedCardPanel)
                 {
                     continue;
                 }
                 c.BackColor = surface;
                 if (c is Label || c is CheckBox || c is RadioButton)
                 {
-                    c.ForeColor = p.TextPrimary;
+                    c.ForeColor = c.Enabled ? p.TextPrimary : p.DisabledText;
+                    if (c is IThemeable) ((IThemeable)c).ApplyTheme(p);
                 }
                 if (c.HasChildren)
                 {

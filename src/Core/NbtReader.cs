@@ -21,6 +21,16 @@ namespace MCHostSwitcher.Core
         public int End;
     }
 
+    public enum UuidKind
+    {
+        Unknown,
+        StandardOfflineV3,
+        Pcl2OfflineV3,
+        OtherOfflineV3,
+        OnlineOrRandomV4,
+        OtherVersion
+    }
+
     public sealed class PlayerNbtSummary
     {
         public string InnerUuid { get; set; }
@@ -508,31 +518,145 @@ namespace MCHostSwitcher.Core
             return false;
         }
 
+        public static bool TryNormalizeUuid(string raw, out string normalized)
+        {
+            normalized = null;
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return false;
+            }
+            string s = raw.Trim();
+            Guid g;
+            if (!Guid.TryParseExact(s, "D", out g) && !Guid.TryParseExact(s, "N", out g))
+            {
+                return false;
+            }
+            normalized = g.ToString("D").ToLowerInvariant();
+            return true;
+        }
+
+        public static byte[] UuidToBigEndianBytes(string uuid)
+        {
+            string normalized;
+            if (!TryNormalizeUuid(uuid, out normalized))
+            {
+                throw new ArgumentException("无效的 UUID：" + uuid, "uuid");
+            }
+            string hex = normalized.Replace("-", string.Empty);
+            byte[] result = new byte[16];
+            for (int i = 0; i < 16; i++)
+            {
+                result[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
+            }
+            return result;
+        }
+
+        public static string ComputeStandardOfflineUuid(string playerName)
+        {
+            if (string.IsNullOrEmpty(playerName))
+            {
+                throw new ArgumentException("玩家昵称不能为空。", "playerName");
+            }
+            byte[] input = Encoding.UTF8.GetBytes("OfflinePlayer:" + playerName);
+            using (MD5 md5 = MD5.Create())
+            {
+                byte[] hash = md5.ComputeHash(input);
+                hash[6] = (byte)((hash[6] & 0x0f) | 0x30);
+                hash[8] = (byte)((hash[8] & 0x3f) | 0x80);
+                uint i0 = (uint)ReadInt(hash, 0);
+                uint i1 = (uint)ReadInt(hash, 4);
+                uint i2 = (uint)ReadInt(hash, 8);
+                uint i3 = (uint)ReadInt(hash, 12);
+                return UuidFromFourUints(i0, i1, i2, i3);
+            }
+        }
+
+        public static UuidKind ClassifyUuid(string uuid, string playerName)
+        {
+            string canonical;
+            if (!TryNormalizeUuid(uuid, out canonical))
+            {
+                return UuidKind.Unknown;
+            }
+            char ver = canonical[14];
+            if (ver == '4')
+            {
+                return UuidKind.OnlineOrRandomV4;
+            }
+            if (ver == '3')
+            {
+                if (!string.IsNullOrEmpty(playerName))
+                {
+                    string expected = ComputeStandardOfflineUuid(playerName);
+                    if (string.Equals(canonical, expected, StringComparison.Ordinal))
+                    {
+                        return UuidKind.StandardOfflineV3;
+                    }
+                }
+                if (canonical.StartsWith("00000000-0000-3", StringComparison.Ordinal))
+                {
+                    return UuidKind.Pcl2OfflineV3;
+                }
+                return UuidKind.OtherOfflineV3;
+            }
+            if ((ver >= '0' && ver <= '9') || (ver >= 'a' && ver <= 'f'))
+            {
+                return UuidKind.OtherVersion;
+            }
+            return UuidKind.Unknown;
+        }
+
         public static string GetUuidVersionLabel(string uuid)
         {
-            if (string.IsNullOrEmpty(uuid) || uuid.Length < 15)
+            return GetUuidVersionLabel(uuid, null);
+        }
+
+        public static string GetUuidVersionLabel(string uuid, string playerName)
+        {
+            UuidKind kind = ClassifyUuid(uuid, playerName);
+            switch (kind)
             {
-                return "未知";
+                case UuidKind.StandardOfflineV3:
+                    return "标准离线 (v3)";
+                case UuidKind.Pcl2OfflineV3:
+                    return "PCL2 离线 (v3)";
+                case UuidKind.OtherOfflineV3:
+                    return "离线/名称哈希 (v3)";
+                case UuidKind.OnlineOrRandomV4:
+                    return "正版/随机 (v4)";
+                case UuidKind.OtherVersion:
+                    string canonical;
+                    if (TryNormalizeUuid(uuid, out canonical))
+                    {
+                        return "v" + canonical[14];
+                    }
+                    return "未知";
+                default:
+                    return "未知";
             }
-            string canonical = uuid;
-            Guid g;
-            if (Guid.TryParse(uuid, out g))
+        }
+
+        public static string GetUuidKindDescription(string uuid, string playerName)
+        {
+            UuidKind kind = ClassifyUuid(uuid, playerName);
+            switch (kind)
             {
-                canonical = g.ToString().ToLowerInvariant();
+                case UuidKind.StandardOfflineV3:
+                    return "标准离线 (v3)：与 Minecraft 原版离线公式 OfflinePlayer:<昵称> 精确匹配";
+                case UuidKind.Pcl2OfflineV3:
+                    return "PCL2 离线 (v3)：符合 PCL2 启动器前导零自定义格式（00000000-0000-3xxx-...）";
+                case UuidKind.OtherOfflineV3:
+                    return "离线/名称哈希 (v3)：v3 名称哈希，但未命中当前昵称的标准离线公式（可能因昵称未知、大小写不同或其他启动器/外置哈希）";
+                case UuidKind.OnlineOrRandomV4:
+                    return "正版/随机 (v4)：常见于正版账号，也可能来自部分外置登录/皮肤站";
+                case UuidKind.OtherVersion:
+                    string canonical;
+                    return TryNormalizeUuid(uuid, out canonical)
+                        ? ("其他 UUID 版本（v" + canonical[14] + "）")
+                        : "未知 UUID 版本";
+                default:
+                    return "未知 UUID 格式";
             }
-            if (canonical.Length >= 15 && canonical[14] == '4')
-            {
-                return "UUID v4";
-            }
-            if (canonical.Length >= 15 && canonical[14] == '3')
-            {
-                return "UUID v3";
-            }
-            if (canonical.Length >= 15)
-            {
-                return "v" + canonical[14];
-            }
-            return "未知";
         }
 
         public static PlayerNbtSummary TryExtractPlayerSummary(byte[] data, List<NbtTag> tags)

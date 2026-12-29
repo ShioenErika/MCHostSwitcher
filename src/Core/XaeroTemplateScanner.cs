@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 
 namespace MCHostSwitcher.Core
 {
@@ -103,11 +104,8 @@ namespace MCHostSwitcher.Core
         }
 
         /// <summary>
-        /// 严格对照 XaerosWorldMap_1.39.2 MapProcessor.getMainId 的服务器地址转文件夹后缀规则：
-        /// 1. 去端口（兼容 [IPv6]:port 与 host:port）
-        /// 2. 去末尾多余的 '.'
-        /// 3. 移除 '[' 和 ']'
-        /// 4. 将剩余 ':' 替换为 '§' (\u00A7)
+        /// 按 Xaero MapProcessor.getMainId(5)（1.40.11–1.47.5）真实字节码规则清洗地址：
+        /// ① 去端口 → ② 去除末尾点 → ③ 移除 IPv6 方括号 → ④ 冒号转点 → ⑤ Trim 并将新产生的末尾点（如 IPv6 ::）逐个替换为逗号。
         /// </summary>
         public static string FormatXaeroServerSuffix(string rawIp)
         {
@@ -138,19 +136,31 @@ namespace MCHostSwitcher.Core
                 s = s.Substring(0, portIdx);
             }
 
-            while (s.EndsWith(".", StringComparison.Ordinal))
-            {
-                s = s.Substring(0, s.Length - 1);
-            }
-
+            s = s.TrimEnd('.');
             s = s.Replace("[", string.Empty).Replace("]", string.Empty);
-            s = s.Replace(":", "\u00A7");
-            return s.Trim();
+            s = s.Replace(':', '.');
+            s = s.Trim();
+            string trimmed = s.TrimEnd('.');
+            return trimmed + new string(',', s.Length - trimmed.Length);
+        }
+
+        private static IEnumerable<string> LegacyServerSuffixAliases(string rawIp)
+        {
+            if (string.IsNullOrWhiteSpace(rawIp)) yield break;
+            string s = rawIp.Trim();
+            int firstColon = s.IndexOf(':');
+            int lastColon = s.LastIndexOf(':');
+            if (firstColon == lastColon) yield break;
+            int bracketPort = s.LastIndexOf("]:", StringComparison.Ordinal);
+            if (bracketPort >= 0) s = s.Substring(0, bracketPort + 1);
+            s = s.TrimEnd('.');
+            yield return s.Replace(':', '\u00A7'); // v2 (1.38.8)
+            yield return s.Replace("[", string.Empty).Replace("]", string.Empty).Replace(':', '\u00A7'); // v3 (1.39.0-1.39.2)
         }
 
         public static List<MultiplayerTemplate> ScanMultiplayerTemplates(
             string xaeroRoot,
-            string serversDatPath)
+            string serversDatPath, XaeroLayoutKind? choice = null)
         {
             List<MultiplayerTemplate> result = new List<MultiplayerTemplate>();
             Dictionary<string, MultiplayerTemplate> bySuffix =
@@ -166,12 +176,20 @@ namespace MCHostSwitcher.Core
                 {
                     suffixToServerName[suffix] = entry.Name ?? string.Empty;
                 }
+                foreach (string legacyAlias in LegacyServerSuffixAliases(entry.RawIp))
+                {
+                    if (!string.IsNullOrEmpty(legacyAlias) && !suffixToServerName.ContainsKey(legacyAlias))
+                    {
+                        suffixToServerName[legacyAlias] = entry.Name ?? string.Empty;
+                    }
+                }
             }
 
-            if (!string.IsNullOrEmpty(xaeroRoot))
+            var layout = XaeroLayout.Resolve(xaeroRoot, choice);
+            if (layout != null && layout.Kind != XaeroLayoutKind.MixedConflict)
             {
-                string worldMapRoot = Path.Combine(xaeroRoot, "world-map");
-                string minimapRoot = Path.Combine(xaeroRoot, "minimap");
+                string worldMapRoot = layout.WorldMapRoot;
+                string minimapRoot = layout.MinimapRoot;
                 if (Directory.Exists(worldMapRoot))
                 {
                     string[] dirs = Directory.GetDirectories(worldMapRoot, "Multiplayer_*");
@@ -194,20 +212,23 @@ namespace MCHostSwitcher.Core
                         string[] dims = Directory.GetDirectories(dir);
                         tpl.DimensionCount = dims.Length;
                         int zipCount = 0;
-                        string detectedId = null;
+                        var candidateIds = new HashSet<string>(StringComparer.Ordinal);
+                        var activeIds = new HashSet<string>(StringComparer.Ordinal);
 
                         foreach (string dim in dims)
                         {
                             foreach (string mwDir in Directory.GetDirectories(dim, "mw$*"))
                             {
                                 string id = Path.GetFileName(mwDir).Substring(3);
-                                if (detectedId == null && XaeroConversionService.IsSignedInteger(id))
-                                {
-                                    detectedId = id;
-                                }
+                                if (XaeroNameCodec.ValidId(id)) candidateIds.Add(id);
                                 try
                                 {
-                                    zipCount += Directory.GetFiles(mwDir, "*.zip", SearchOption.AllDirectories).Length;
+                                    foreach (string region in MapPolicy.Regions(mwDir))
+                                    {
+                                        if (new FileInfo(region).Length == 0) continue;
+                                        zipCount++;
+                                        if (XaeroNameCodec.ValidId(id)) activeIds.Add(id);
+                                    }
                                 }
                                 catch (Exception)
                                 {
@@ -216,7 +237,7 @@ namespace MCHostSwitcher.Core
                         }
 
                         // 若 world-map 尚未生成 mw$，尝试从 minimap 的 mw$<id>_*.txt 提取
-                        if (detectedId == null && Directory.Exists(minimapRoot))
+                        if (candidateIds.Count == 0 && Directory.Exists(minimapRoot))
                         {
                             string mmSave = Path.Combine(minimapRoot, folderName);
                             if (Directory.Exists(mmSave))
@@ -228,21 +249,14 @@ namespace MCHostSwitcher.Core
                                         string fn = Path.GetFileNameWithoutExtension(wpFile);
                                         int underscore = fn.IndexOf('_');
                                         string id = underscore > 3 ? fn.Substring(3, underscore - 3) : fn.Substring(3);
-                                        if (XaeroConversionService.IsSignedInteger(id))
-                                        {
-                                            detectedId = id;
-                                            break;
-                                        }
-                                    }
-                                    if (detectedId != null)
-                                    {
-                                        break;
+                                        if (XaeroNameCodec.ValidId(id)) candidateIds.Add(id);
                                     }
                                 }
                             }
                         }
 
-                        tpl.DetectedWorldId = detectedId;
+                        var ids = activeIds.Count > 0 ? activeIds : candidateIds;
+                        tpl.DetectedWorldId = ids.Count == 1 ? ids.Single() : null;
                         tpl.ZipCount = zipCount;
                         tpl.IsEmptySlot = zipCount <= 4;
                         result.Add(tpl);
@@ -256,6 +270,19 @@ namespace MCHostSwitcher.Core
             {
                 string suffix = FormatXaeroServerSuffix(entry.RawIp);
                 if (string.IsNullOrEmpty(suffix) || bySuffix.ContainsKey(suffix))
+                {
+                    continue;
+                }
+                bool matchedLegacyOnDisk = false;
+                foreach (string legacyAlias in LegacyServerSuffixAliases(entry.RawIp))
+                {
+                    if (bySuffix.ContainsKey(legacyAlias))
+                    {
+                        matchedLegacyOnDisk = true;
+                        break;
+                    }
+                }
+                if (matchedLegacyOnDisk)
                 {
                     continue;
                 }

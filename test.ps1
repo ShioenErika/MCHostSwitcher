@@ -15,7 +15,7 @@ $core = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src\Core') -Filter 
     ForEach-Object { $_.FullName }
 
 Write-Host '=== Compiling UnifiedTests ==='
-& $csc /nologo /codepage:65001 /target:exe /platform:anycpu `
+& $csc /nologo /codepage:65001 /langversion:5 /target:exe /platform:anycpu `
     "/out:$testOutput\UnifiedTests.exe" `
     /reference:System.dll `
     /reference:System.Core.dll `
@@ -39,7 +39,7 @@ $app = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src\App') -Filter '*
 
 Write-Host ''
 Write-Host '=== Compiling V101RegressionTests ==='
-& $csc /nologo /codepage:65001 /target:exe /platform:anycpu /main:V101RegressionTests `
+& $csc /nologo /codepage:65001 /langversion:5 /target:exe /platform:anycpu /main:V101RegressionTests `
     "/out:$testOutput\V101RegressionTests.exe" `
     /reference:System.dll `
     /reference:System.Core.dll `
@@ -61,6 +61,34 @@ if ($LASTEXITCODE -ne 0) {
     throw "V101RegressionTests failed with exit code $LASTEXITCODE."
 }
 
+Write-Host ''
+Write-Host '=== Compiling Phase1RegressionTests ==='
+& $csc /nologo /codepage:65001 /langversion:5 /target:exe /platform:anycpu /main:Phase1RegressionTests `
+    "/out:$testOutput\Phase1RegressionTests.exe" `
+    /reference:System.dll /reference:System.Core.dll /reference:System.Windows.Forms.dll `
+    /reference:System.Drawing.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll `
+    $core $app (Join-Path $PSScriptRoot 'tests\Phase1RegressionTests.cs')
+if ($LASTEXITCODE -ne 0) { throw "Phase1RegressionTests build failed: $LASTEXITCODE." }
+
+Write-Host '=== Running Phase1RegressionTests ==='
+$phaseFixtures = Join-Path (Split-Path -Parent $PSScriptRoot) 'xaero兼容\fixtures'
+& "$testOutput\Phase1RegressionTests.exe" $phaseFixtures
+if ($LASTEXITCODE -ne 0) { throw "Phase1RegressionTests failed: $LASTEXITCODE." }
+
+Write-Host ''
+Write-Host '=== Compiling Phase2RegressionTests ==='
+& $csc /nologo /codepage:65001 /langversion:5 /target:exe /platform:anycpu /main:Phase2RegressionTests `
+    "/out:$testOutput\Phase2RegressionTests.exe" `
+    /reference:System.dll /reference:System.Core.dll /reference:System.Windows.Forms.dll `
+    /reference:System.Drawing.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll `
+    $core $app (Join-Path $PSScriptRoot 'tests\Phase1RegressionTests.cs') `
+    (Join-Path $PSScriptRoot 'tests\Phase2RegressionTests.cs')
+if ($LASTEXITCODE -ne 0) { throw "Phase2RegressionTests build failed: $LASTEXITCODE." }
+
+Write-Host '=== Running Phase2RegressionTests ==='
+& "$testOutput\Phase2RegressionTests.exe" $phaseFixtures
+if ($LASTEXITCODE -ne 0) { throw "Phase2RegressionTests failed: $LASTEXITCODE." }
+
 if ([string]::IsNullOrWhiteSpace($FixturePath)) {
     Write-Host ''
     Write-Host 'SKIP: 未指定 -FixturePath，已跳过可选真实整合包集成测试'
@@ -73,7 +101,7 @@ if (-not (Test-Path -LiteralPath $FixturePath)) {
 
 Write-Host ''
 Write-Host '=== Compiling FixtureIntegrationTests ==='
-& $csc /nologo /codepage:65001 /target:exe /platform:anycpu `
+& $csc /nologo /codepage:65001 /langversion:5 /target:exe /platform:anycpu `
     "/out:$testOutput\FixtureIntegrationTests.exe" `
     /reference:System.dll `
     /reference:System.Core.dll `

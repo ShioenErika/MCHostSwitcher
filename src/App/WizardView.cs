@@ -465,6 +465,16 @@ namespace MCHostSwitcher.UI
 
             assetPill.Text = string.Format("已发现 {0} 个存档 · {1} 份地图", saveCount, xaeroCount);
             assetPill.Variant = (saveCount > 0 || xaeroCount > 0) ? PillVariant.Info : PillVariant.Neutral;
+            bool mixed = ctx != null && ctx.Layout != null && ctx.Layout.Kind == XaeroLayoutKind.MixedConflict;
+            if (mixed)
+            {
+                assetPill.Text = saveCount + " 个存档 · 混合冲突";
+                assetPill.Variant = PillVariant.Warning;
+            }
+            else if (ctx != null && ctx.HasXaero) assetPill.Text += " · " + ctx.LayoutLabel;
+            serverHintLabel.Text = mixed ? "请在地图页明确选择统一目录或经典双根，再预览转换。" :
+                ctx != null && !string.IsNullOrEmpty(ctx.XaeroNotice) ? ctx.XaeroNotice :
+                "交接前请退出游戏并保留原始副本。没有 Xaero 可跳过地图步骤。";
             assetPill.FitToText(155, 12, 26);
         }
 
@@ -580,7 +590,7 @@ namespace MCHostSwitcher.UI
             {
                 stepperHeaderLabel.Text = "按这 2 步导出地图分享包：";
                 steps.Add(new StepDef("1",
-                    "准备一个空文件夹用来放分享包。工具会保留你的原存档不动，并在目标里生成标准 xaero\\ 文件夹和使用说明。",
+                    "选择空文件夹存放分享包和使用说明。原地图会保留。默认跟随源布局，可在进阶选项中切换导出格式。",
                     null, MaterialButtonStyle.Text, null, null));
                 steps.Add(new StepDef("2",
                     "填入你开服用的地址，勾选需要共享的内容（可选保留自己标的航点或过滤自动死亡点）。想补缺失维度可以打开进阶里的离线生成。",

@@ -614,12 +614,14 @@ namespace MCHostSwitcher.UI
 
         public void ApplyTheme(ThemePalette palette)
         {
+            ThemeManager.ApplyTitleBarTheme(this);
             BackColor = palette.CanvasBg;
             ForeColor = palette.TextPrimary;
             headerTitle.ForeColor = palette.TextPrimary;
             summaryLabel.ForeColor = palette.TextSecondary;
             listScrollPanel.BackColor = palette.CanvasBg;
             listStack.BackColor = palette.CanvasBg;
+            ThemeManager.ApplyControlTheme(listScrollPanel, palette.IsDark ? "DarkMode_Explorer" : "Explorer");
 
             detailCard.ApplyTheme(palette);
             Color dFill = detailCard.GetEffectiveFillColor(palette);
@@ -630,6 +632,7 @@ namespace MCHostSwitcher.UI
             copyDetailBtn.ApplyTheme(palette);
             detailBox.BackColor = dFill;
             detailBox.ForeColor = palette.TextPrimary;
+            ThemeManager.ApplyControlTheme(detailBox, palette.IsDark ? "DarkMode_Explorer" : "Explorer");
 
             restoreBtn.ApplyTheme(palette);
             deleteBtn.ApplyTheme(palette);

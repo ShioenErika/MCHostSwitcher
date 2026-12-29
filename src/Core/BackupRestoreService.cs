@@ -15,7 +15,8 @@ namespace MCHostSwitcher.Core
         XaeroGuestToHost,
         XaeroGuestToGuest,
         HostUnbind,
-        HostBind
+        HostBind,
+        PlayerMigrate
     }
 
     public sealed class BackupRecord
@@ -31,12 +32,13 @@ namespace MCHostSwitcher.Core
             get
             {
                 string schema = GetFirst("Schema");
-                return Legacy && (IsBinding || (schema.Length > 0 && schema != "1"));
+                return Legacy && (IsBinding || IsPlayerMigrate || (schema.Length > 0 && schema != "1"));
             }
         }
         public bool IsBinding { get { return Type == BackupRecordType.HostBind || Type == BackupRecordType.HostUnbind; } }
-        public bool Legacy { get { return GetFirst("Schema") != (IsBinding ? "3" : "2"); } }
-        public bool IsHost { get { return IsBinding || Type == BackupRecordType.HostReplace || Type == BackupRecordType.HostSyncOnly; } }
+        public bool IsPlayerMigrate { get { return Type == BackupRecordType.PlayerMigrate; } }
+        public bool Legacy { get { return GetFirst("Schema") != (IsPlayerMigrate ? "4" : IsBinding ? "3" : "2"); } }
+        public bool IsHost { get { return IsBinding || IsPlayerMigrate || Type == BackupRecordType.HostReplace || Type == BackupRecordType.HostSyncOnly; } }
         public bool Pending { get { return !Legacy && !IsRestored && GetFirst("Status") != "Complete" && GetFirst("Status") != "RolledBack"; } }
         public string StateText { get { return IsRestored ? "已还原" : Legacy ? "旧版 · 只读" : Pending ? "需要恢复" : GetFirst("Status") == "RolledBack" ? "已回滚" : "待检查"; } }
         public bool IsRestored { get; set; }
@@ -51,6 +53,7 @@ namespace MCHostSwitcher.Core
                 {
                     case BackupRecordType.HostUnbind: return "解除绑定";
                     case BackupRecordType.HostBind: return "指定房主";
+                    case BackupRecordType.PlayerMigrate: return "玩家数据迁移";
                     case BackupRecordType.HostReplace: return "房主替换";
                     case BackupRecordType.HostSyncOnly: return "房主同步";
                     case BackupRecordType.XaeroHostToGuest: return "Xaero 主机→从机";
@@ -158,6 +161,8 @@ namespace MCHostSwitcher.Core
                     if (rec != null && (includeRestored || !rec.IsRestored))
                     {
                         rec.Workspace = ctx;
+                        if (!rec.IsHost && rec.GetFirst("Layout") == "LegacySplit")
+                            rec.Summary = "经典双根 · " + rec.Summary;
                         records.Add(rec);
                     }
                 }
@@ -343,6 +348,20 @@ namespace MCHostSwitcher.Core
                         (old.Length == 0 ? "未绑定" : ShortUuid(old)) + " → " +
                         (next.Length == 0 ? "未绑定" : ShortUuid(next)) + ")";
                 }
+                else if (string.Equals(typeStr, "PlayerMigrate", StringComparison.OrdinalIgnoreCase))
+                {
+                    rec.Type = BackupRecordType.PlayerMigrate;
+                    string srcName = rec.GetFirst("SourceName");
+                    string dstName = rec.GetFirst("TargetName");
+                    string srcLabel = string.IsNullOrEmpty(srcName)
+                        ? ShortUuid(rec.GetFirst("SourceUuid"))
+                        : (srcName + "/" + ShortUuid(rec.GetFirst("SourceUuid")));
+                    string dstLabel = string.IsNullOrEmpty(dstName)
+                        ? ShortUuid(rec.GetFirst("TargetUuid"))
+                        : (dstName + "/" + ShortUuid(rec.GetFirst("TargetUuid")));
+                    string modeLabel = rec.GetFirst("RemoveSource") == "1" ? " · 移除源" : " · 复制";
+                    rec.Summary = "玩家数据迁移：" + rec.GetFirst("WorldName") + " (" + srcLabel + " → " + dstLabel + modeLabel + ")";
+                }
                 else if (string.Equals(typeStr, "HostReplace", StringComparison.OrdinalIgnoreCase))
                 {
                     rec.Type = BackupRecordType.HostReplace;
@@ -454,6 +473,14 @@ namespace MCHostSwitcher.Core
             {
                 roots.Add(WorkspaceLocator.TrimDir(Path.GetFullPath(
                     Path.Combine(ctx.XaeroRoot, ".xaero-converter-backups"))));
+            }
+            if (ctx.Layout != null && !string.IsNullOrEmpty(ctx.VersionRoot))
+            {
+                foreach (var layout in new[] {
+                    new XaeroLayout(ctx.VersionRoot, XaeroLayoutKind.LegacySplit),
+                    new XaeroLayout(Path.Combine(ctx.VersionRoot, "xaero"), XaeroLayoutKind.UnifiedModern) })
+                    if (Directory.Exists(layout.BackupRoot) && !roots.Contains(layout.BackupRoot))
+                        roots.Add(layout.BackupRoot);
             }
             return roots;
         }

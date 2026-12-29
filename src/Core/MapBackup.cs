@@ -82,23 +82,32 @@ namespace MCHostSwitcher.Core
     {
         readonly string root, dir, manifest, journal;
         readonly List<string> fields = new List<string>();
-        readonly string source, target;
+        readonly string source, target, sourceMini, targetMini;
         readonly bool mini, copy;
+        readonly XaeroLayout layout;
 
         public MapBackup(string folder, ConversionOptions o, ValidationResult v)
         {
-            root = Path.GetFullPath(o.XaeroRoot).TrimEnd('\\');
+            layout = v.Layout;
+            root = layout.Root;
             dir = folder;
             manifest = Path.Combine(dir, "backup_manifest.txt");
             journal = Path.Combine(dir, "moves.log");
             source = o.SaveName;
             target = v.TargetSaveName;
-            mini = o.IncludeMinimapWaypoints && Directory.Exists(Path.Combine(root,"minimap",source));
+            sourceMini = string.IsNullOrEmpty(v.SourceMinimapSaveName) ? source : v.SourceMinimapSaveName;
+            targetMini = string.IsNullOrEmpty(v.TargetMinimapSaveName) ? target : v.TargetMinimapSaveName;
+            mini = o.IncludeMinimapWaypoints && Directory.Exists(Path.Combine(layout.MinimapRoot,sourceMini));
             copy = o.OutputMode == ConversionOutputMode.CopyPreserveSource;
             fields.Add("Schema=2");
+            fields.Add("Layout=" + layout.Kind);
             fields.Add("Type=Xaero" + o.Direction);
             fields.Add("SourceSave=" + source);
             fields.Add("TargetSave=" + target);
+            if (mini && !string.Equals(sourceMini, source, StringComparison.Ordinal))
+                fields.Add("SourceMinimapSave=" + sourceMini);
+            if (mini && !string.Equals(targetMini, target, StringComparison.Ordinal))
+                fields.Add("TargetMinimapSave=" + targetMini);
             fields.Add("Timestamp=" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff",System.Globalization.CultureInfo.InvariantCulture));
             fields.Add("HasMinimap=" + (mini ? "1" : "0"));
             fields.Add("OutputMode=" + (copy ? "Copy" : "InPlace"));
@@ -106,15 +115,15 @@ namespace MCHostSwitcher.Core
             fields.Add("SourceWorldId=" + v.DetectedWorldId);
             fields.Add("TargetWorldId=" + v.EffectiveWorldId);
             fields.Add("WorldIdChanged=" + (v.DetectedWorldId != v.EffectiveWorldId ? "1" : "0"));
-            fields.Add("Before=" + State(root, source, mini));
-            fields.Add("Previous=" + State(root, target, mini));
+            fields.Add("Before=" + State(layout, source, sourceMini, mini));
+            fields.Add("Previous=" + State(layout, target, targetMini, mini));
             File.WriteAllText(journal, "");
             Status("Committing");
         }
 
-        internal static string State(string root, string save, bool mini)
+        internal static string State(XaeroLayout layout, string wmSave, string mmSave, bool mini)
         {
-            return BackupPaths.Tree(Path.Combine(root,"world-map",save)) + (mini ? ":" + BackupPaths.Tree(Path.Combine(root,"minimap",save)) : "");
+            return BackupPaths.Tree(Path.Combine(layout.WorldMapRoot,wmSave)) + (mini ? ":" + BackupPaths.Tree(Path.Combine(layout.MinimapRoot,mmSave)) : "");
         }
 
         internal void Status(string state)
@@ -137,31 +146,52 @@ namespace MCHostSwitcher.Core
             { var bytes = Encoding.UTF8.GetBytes(line); f.Write(bytes,0,bytes.Length); f.Flush(true); }
         }
 
-        static string BackupDigest(string folder)
+        static string BackupDigest(string folder, XaeroLayout layout)
         {
             return BackupPaths.Digest(Path.Combine(folder,"moves.log")) + ":" +
-                string.Join(":",new[]{"world-map","minimap","replaced-target","undo"}.Select(n=>BackupPaths.Tree(Path.Combine(folder,n))));
+                string.Join(":",new[]{layout.MapKey,layout.MiniKey,"replaced-target","undo"}.Select(n=>BackupPaths.Tree(Path.Combine(folder,n))));
         }
 
         internal void Complete()
         {
-            string after = State(root,target,mini);
-            if (after.Contains("-") || State(Path.Combine(dir,"replaced-target"),target,mini) != fields.First(l=>l.StartsWith("Previous=")).Substring(9))
+            string after = State(layout,target,targetMini,mini);
+            if (after.Contains("-") || State(new XaeroLayout(Path.Combine(dir,"replaced-target"),layout.Kind),target,targetMini,mini) != fields.First(l=>l.StartsWith("Previous=")).Substring(9))
                 throw new IOException("目标或被替换的地图未完整写入。");
             fields.Add("After="+after);
-            fields.Add("BackupHash="+BackupDigest(dir));
+            fields.Add("BackupHash="+BackupDigest(dir,layout));
             fields.Add("Seal="+NbtReader.Sha256Hex(Encoding.UTF8.GetBytes(string.Join("\n",fields))));
             Status("Complete");
         }
 
-        static string Resolve(BackupRecord r, string rel)
+        static string MiniName(BackupRecord r, string key, string fallback)
         {
-            string root = r.Workspace.XaeroRoot.TrimEnd('\\');
+            string val = r.GetFirst(key);
+            return string.IsNullOrEmpty(val) ? fallback : val;
+        }
+
+        static XaeroLayout RecordLayout(BackupRecord r)
+        {
+            string value = r.GetFirst("Layout");
+            bool split = value == "LegacySplit";
+            if (!split && !string.IsNullOrEmpty(value) && value != "UnifiedModern" && value != "Unified")
+                throw new IOException("备份布局无效。");
+            string root = r.Workspace.XaeroRoot;
+            if (!string.IsNullOrEmpty(r.Workspace.VersionRoot) && r.Workspace.Layout != null)
+                root = split ? r.Workspace.VersionRoot : Path.Combine(r.Workspace.VersionRoot, "xaero");
+            if (string.IsNullOrEmpty(root)) throw new IOException("未选择地图目录。");
+            return new XaeroLayout(root, split ? XaeroLayoutKind.LegacySplit : XaeroLayoutKind.UnifiedModern);
+        }
+
+        static string Resolve(BackupRecord r, XaeroLayout layout, string rel)
+        {
+            string root = layout.Root;
             string[] parts = rel.Split('\\');
             if (parts.Length < 2 || parts.Any(n=>!BackupPaths.Name(n))) throw new IOException("清单包含无效路径。");
             string full = Path.Combine(root,rel);
-            bool map = (parts[0]=="world-map" || parts[0]=="minimap") &&
-                (parts[1]==r.GetFirst("SourceSave") || parts[1]==r.GetFirst("TargetSave"));
+            string src = r.GetFirst("SourceSave"), dst = r.GetFirst("TargetSave");
+            string srcMini = MiniName(r, "SourceMinimapSave", src), dstMini = MiniName(r, "TargetMinimapSave", dst);
+            bool map = (parts[0]==layout.MapKey && (parts[1]==src || parts[1]==dst)) ||
+                (parts[0]==layout.MiniKey && (parts[1]==srcMini || parts[1]==dstMini));
             if ((!map && !full.StartsWith(r.BackupDir+"\\",StringComparison.OrdinalIgnoreCase)) || !BackupPaths.Safe(full))
                 throw new IOException("清单路径与当前地图不匹配。");
             return full;
@@ -169,26 +199,31 @@ namespace MCHostSwitcher.Core
 
         public static string Check(BackupRecord r)
         {
-            string root = r.Workspace.XaeroRoot;
+            var layout = RecordLayout(r);
+            string root = layout.Root;
             string src = r.GetFirst("SourceSave"), dst = r.GetFirst("TargetSave");
+            string srcMini = MiniName(r, "SourceMinimapSave", src), dstMini = MiniName(r, "TargetMinimapSave", dst);
             bool mini = r.GetFirst("HasMinimap")=="1";
             if (string.IsNullOrEmpty(root) || !BackupPaths.Name(src) || !BackupPaths.Name(dst) ||
-                !string.Equals(Path.GetDirectoryName(r.BackupDir),Path.Combine(root,".xaero-converter-backups"),StringComparison.OrdinalIgnoreCase))
+                !BackupPaths.Name(srcMini) || !BackupPaths.Name(dstMini) ||
+                !string.Equals(Path.GetDirectoryName(r.BackupDir),layout.BackupRoot,StringComparison.OrdinalIgnoreCase))
                 throw new IOException("当前目录与备份不符。");
             string[] lines = File.ReadAllLines(r.ManifestPath);
             if (lines.Length < 3 || lines.Last()!="Status=Complete" ||
                 lines[lines.Length-2]!="Seal="+NbtReader.Sha256Hex(Encoding.UTF8.GetBytes(string.Join("\n",lines.Take(lines.Length-2)))))
                 throw new IOException("备份清单损坏。");
-            if (BackupDigest(r.BackupDir)!=r.GetFirst("BackupHash")) throw new IOException("备份缺件或内容已变化，未移动现有地图。");
-            if (State(root,dst,mini)!=r.GetFirst("After")) throw new IOException("目标地图已产生新数据或缺失，请先另存当前地图，停止自动还原。");
-            if (r.GetFirst("OutputMode")!="Copy" && (Directory.Exists(Path.Combine(root,"world-map",src)) ||
-                (mini && Directory.Exists(Path.Combine(root,"minimap",src))))) throw new IOException("原 world-map / minimap 位置已被占用。");
-            return "地图目录：" + root + "\n" + dst + (r.GetFirst("OutputMode")=="Copy" ? " 将移入备份，恢复原目标状态" : " → " + src + "，并恢复原目标状态");
+            if (BackupDigest(r.BackupDir,layout)!=r.GetFirst("BackupHash")) throw new IOException("备份缺件或内容已变化，未移动现有地图。");
+            if (State(layout,dst,dstMini,mini)!=r.GetFirst("After")) throw new IOException("目标地图已产生新数据或缺失，请先另存当前地图，停止自动还原。");
+            if (r.GetFirst("OutputMode")!="Copy" && (Directory.Exists(Path.Combine(layout.WorldMapRoot,src)) ||
+                (mini && Directory.Exists(Path.Combine(layout.MinimapRoot,srcMini))))) throw new IOException("原 world-map / minimap 位置已被占用。");
+            return layout.Label + "地图目录：" + root + "\n" + dst + (r.GetFirst("OutputMode")=="Copy" ? " 将移入备份，恢复原目标状态" : " → " + src + "，并恢复原目标状态");
         }
 
         public static RestoreResult Restore(BackupRecord r)
         {
-            string root=r.Workspace.XaeroRoot, src=r.GetFirst("SourceSave"), dst=r.GetFirst("TargetSave");
+            var layout = RecordLayout(r);
+            string root=layout.Root, src=r.GetFirst("SourceSave"), dst=r.GetFirst("TargetSave");
+            string srcMini = MiniName(r, "SourceMinimapSave", src), dstMini = MiniName(r, "TargetMinimapSave", dst);
             bool mini=r.GetFirst("HasMinimap")=="1", copy=r.GetFirst("OutputMode")=="Copy";
             var tx=new FileTransaction();
             byte[] original=File.ReadAllBytes(r.ManifestPath);
@@ -198,12 +233,16 @@ namespace MCHostSwitcher.Core
             {
                 if (copy)
                 {
-                    foreach (string kind in mini ? new[]{"world-map","minimap"} : new[]{"world-map"})
+                    string path=Path.Combine(root,layout.MapKey,dst);
+                    tx.MoveDirectory(path,Path.Combine(r.BackupDir,"_restored_copy_target",layout.MapKey,dst));
+                    string old=Path.Combine(r.BackupDir,"replaced-target",layout.MapKey,dst);
+                    if (Directory.Exists(old)) tx.MoveDirectory(old,path);
+                    if (mini)
                     {
-                        string path=Path.Combine(root,kind,dst);
-                        tx.MoveDirectory(path,Path.Combine(r.BackupDir,"_restored_copy_target",kind,dst));
-                        string old=Path.Combine(r.BackupDir,"replaced-target",kind,dst);
-                        if (Directory.Exists(old)) tx.MoveDirectory(old,path);
+                        string mPath=Path.Combine(root,layout.MiniKey,dstMini);
+                        tx.MoveDirectory(mPath,Path.Combine(r.BackupDir,"_restored_copy_target",layout.MiniKey,dstMini));
+                        string mOld=Path.Combine(r.BackupDir,"replaced-target",layout.MiniKey,dstMini);
+                        if (Directory.Exists(mOld)) tx.MoveDirectory(mOld,mPath);
                     }
                 }
                 else
@@ -211,8 +250,8 @@ namespace MCHostSwitcher.Core
                     foreach (var line in File.ReadAllLines(Path.Combine(r.BackupDir,"moves.log")).Reverse())
                     {
                         var parts=line.Split('|');
-                        var a=Resolve(r,parts[1]);
-                        var b=parts[2]=="" ? null : Resolve(r,parts[2]);
+                        var a=Resolve(r,layout,parts[1]);
+                        var b=parts[2]=="" ? null : Resolve(r,layout,parts[2]);
                         switch(parts[0])
                         {
                             case "D": tx.MoveDirectory(b,a); break;
@@ -225,7 +264,7 @@ namespace MCHostSwitcher.Core
                         }
                     }
                 }
-                if ((!copy && State(root,src,mini)!=r.GetFirst("Before")) || State(root,dst,mini)!=r.GetFirst("Previous"))
+                if ((!copy && State(layout,src,srcMini,mini)!=r.GetFirst("Before")) || State(layout,dst,dstMini,mini)!=r.GetFirst("Previous"))
                     throw new IOException("还原后地图清单与原记录不符。");
                 BackupPaths.Atomic(r.ManifestPath,Encoding.UTF8.GetBytes(prefix+"Status=Restored\nRestored=1\n"));
                 r.IsRestored=true;

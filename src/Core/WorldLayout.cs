@@ -12,6 +12,12 @@ namespace MCHostSwitcher.Core
         private const int ReferenceBaseline = 4786;
         private const int LastReviewedDataVersion = 5141;
         internal static string ModernDirectory(string world) { return Path.Combine(world, "players", "data"); }
+        internal static string PlayerDataDirectory(string world, bool modern) { return modern ? ModernDirectory(world) : Path.Combine(world, "playerdata"); }
+        internal static string AdvancementsDirectory(string world, bool modern) { return modern ? Path.Combine(world, "players", "advancements") : Path.Combine(world, "advancements"); }
+        internal static string StatsDirectory(string world, bool modern) { return modern ? Path.Combine(world, "players", "stats") : Path.Combine(world, "stats"); }
+        internal static string PlayerDataRelative(bool modern, string uuid) { return (modern ? "players/data/" : "playerdata/") + uuid + ".dat"; }
+        internal static string AdvancementsRelative(bool modern, string uuid) { return (modern ? "players/advancements/" : "advancements/") + uuid + ".json"; }
+        internal static string StatsRelative(bool modern, string uuid) { return (modern ? "players/stats/" : "stats/") + uuid + ".json"; }
 
         internal static IEnumerable<string> Files(string directory)
         {

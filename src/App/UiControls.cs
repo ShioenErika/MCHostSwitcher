@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace MCHostSwitcher.UI
@@ -777,20 +778,504 @@ namespace MCHostSwitcher.UI
         }
     }
 
+    internal sealed class ModernTextBox : Control, IThemeable
+    {
+        private readonly TextBox inner;
+        private bool hovered;
+        private int cornerRadius = 8;
+
+        public TextBox InnerTextBox
+        {
+            get { return inner; }
+        }
+
+        public int CornerRadius
+        {
+            get { return cornerRadius; }
+            set { cornerRadius = value; Invalidate(); }
+        }
+
+        public bool ReadOnly
+        {
+            get { return inner.ReadOnly; }
+            set
+            {
+                inner.ReadOnly = value;
+                SyncInnerColors(ThemeManager.Current);
+                Invalidate();
+            }
+        }
+
+        public override string Text
+        {
+            get { return inner.Text; }
+            set
+            {
+                if (inner.Text != (value ?? string.Empty))
+                {
+                    inner.Text = value ?? string.Empty;
+                }
+            }
+        }
+
+        public override Font Font
+        {
+            get { return base.Font; }
+            set
+            {
+                base.Font = value;
+                if (inner != null)
+                {
+                    inner.Font = value;
+                    LayoutInner();
+                }
+            }
+        }
+
+        public ModernTextBox()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.UserPaint |
+                     ControlStyles.ResizeRedraw |
+                     ControlStyles.ContainerControl, true);
+            UpdateStyles();
+
+            Cursor = Cursors.IBeam;
+            TabStop = false;
+
+            inner = new TextBox();
+            inner.BorderStyle = BorderStyle.None;
+            inner.Font = ThemeManager.BodyFont;
+            inner.TextChanged += delegate
+            {
+                base.Text = inner.Text;
+                OnTextChanged(EventArgs.Empty);
+            };
+            inner.GotFocus += delegate { Invalidate(); };
+            inner.LostFocus += delegate { Invalidate(); };
+            inner.MouseEnter += delegate { SetHovered(true); };
+            inner.MouseLeave += delegate
+            {
+                if (!ClientRectangle.Contains(PointToClient(Cursor.Position))) SetHovered(false);
+            };
+            Controls.Add(inner);
+
+            base.Font = ThemeManager.BodyFont;
+            Height = ComputeIdealHeight();
+            LayoutInner();
+            ApplyTheme(ThemeManager.Current);
+        }
+
+        private int ComputeIdealHeight()
+        {
+            int textH = inner != null ? inner.PreferredHeight : Font.Height;
+            return Math.Max(ThemeManager.S(28), textH + ThemeManager.S(8));
+        }
+
+        private void LayoutInner()
+        {
+            if (inner == null) return;
+            int idealH = ComputeIdealHeight();
+            if (Dock != DockStyle.Fill && Height < idealH) Height = idealH;
+            int padX = ThemeManager.S(9);
+            int ih = inner.PreferredHeight;
+            int y = Math.Max(ThemeManager.S(3), (Height - ih) / 2);
+            inner.SetBounds(padX, y, Math.Max(20, Width - padX * 2), ih);
+        }
+
+        public override Size GetPreferredSize(Size proposedSize)
+        {
+            int w = proposedSize.Width > 0 ? proposedSize.Width : ThemeManager.S(180);
+            return new Size(w, ComputeIdealHeight());
+        }
+
+        public void Clear()
+        {
+            inner.Clear();
+        }
+
+        public void SelectAll()
+        {
+            inner.SelectAll();
+        }
+
+        public new bool Focus()
+        {
+            return inner.Focus();
+        }
+
+        private void SetHovered(bool value)
+        {
+            if (hovered == value) return;
+            hovered = value;
+            Invalidate();
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            LayoutInner();
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            SetHovered(true);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (!ClientRectangle.Contains(PointToClient(Cursor.Position))) SetHovered(false);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (Enabled) inner.Focus();
+        }
+
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            base.OnEnabledChanged(e);
+            inner.Enabled = Enabled;
+            Cursor = Enabled ? Cursors.IBeam : Cursors.Default;
+            SyncInnerColors(ThemeManager.Current);
+            Invalidate();
+        }
+
+        private void SyncInnerColors(ThemePalette p)
+        {
+            if (inner == null) return;
+            Color bg = Enabled ? p.InputBg : p.InputDisabledBg;
+            Color fg = Enabled ? p.TextPrimary : p.DisabledText;
+            inner.BackColor = bg;
+            inner.ForeColor = fg;
+        }
+
+        public void ApplyTheme(ThemePalette palette)
+        {
+            BackColor = ThemeManager.ResolveParentBg(this, palette);
+            ForeColor = palette.TextPrimary;
+            SyncInnerColors(palette);
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            ThemePalette p = ThemeManager.Current;
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            Color outerBg = ThemeManager.ResolveParentBg(this, p);
+            g.Clear(outerBg);
+
+            Color fill = Enabled ? p.InputBg : p.InputDisabledBg;
+            bool isFocused = inner != null && inner.Focused;
+            Color border = !Enabled
+                ? p.Border
+                : (isFocused ? p.Primary : (hovered ? p.InputHoverBorder : p.InputBorder));
+            float borderW = isFocused ? Math.Max(1.5f, 1.4f * ThemeManager.DpiScale) : Math.Max(1f, 0.9f * ThemeManager.DpiScale);
+
+            RectangleF rect = new RectangleF(0.6f, 0.6f, Width - 1.6f, Height - 1.6f);
+            using (GraphicsPath path = ThemeManager.CreateRoundedRect(rect, ThemeManager.SF(cornerRadius)))
+            using (SolidBrush br = new SolidBrush(fill))
+            using (Pen pen = new Pen(border, borderW))
+            {
+                g.FillPath(br, path);
+                g.DrawPath(pen, path);
+            }
+        }
+    }
+
+    internal sealed class ModernCheckBox : CheckBox, IThemeable
+    {
+        private bool hovered;
+
+        public ModernCheckBox()
+        {
+            SetStyle(ControlStyles.UserPaint |
+                     ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.ResizeRedraw, true);
+            DoubleBuffered = true;
+            AutoSize = true;
+            Cursor = Cursors.Hand;
+        }
+
+        public void ApplyTheme(ThemePalette palette)
+        {
+            BackColor = ThemeManager.ResolveParentBg(this, palette);
+            ForeColor = Enabled ? palette.TextPrimary : palette.DisabledText;
+            Invalidate();
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            hovered = true;
+            base.OnMouseEnter(e);
+            Invalidate();
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            hovered = false;
+            base.OnMouseLeave(e);
+            Invalidate();
+        }
+
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            base.OnEnabledChanged(e);
+            Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+            Invalidate();
+        }
+
+        public override Size GetPreferredSize(Size proposedSize)
+        {
+            Size textSz = TextRenderer.MeasureText(Text ?? string.Empty, Font,
+                new Size(proposedSize.Width > 0 ? Math.Max(40, proposedSize.Width - ThemeManager.S(26)) : int.MaxValue, int.MaxValue),
+                TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            int box = ThemeManager.S(16);
+            int gap = ThemeManager.S(8);
+            return new Size(box + gap + textSz.Width + ThemeManager.S(6), Math.Max(box + ThemeManager.S(4), textSz.Height + ThemeManager.S(4)));
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            ThemePalette p = ThemeManager.Current;
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+            Color bg = ThemeManager.ResolveParentBg(this, p);
+            g.Clear(bg);
+
+            int boxSz = ThemeManager.S(16);
+            int boxY = Math.Max(1, (Height - boxSz) / 2);
+            RectangleF boxRect = new RectangleF(1f, boxY, boxSz - 1f, boxSz - 1f);
+            float r = ThemeManager.SF(4f);
+
+            Color boxFill = !Enabled
+                ? (Checked ? p.DisabledBg : p.InputDisabledBg)
+                : (Checked ? p.Primary : p.InputBg);
+            Color boxBorder = !Enabled
+                ? p.Border
+                : (Checked ? p.Primary : (hovered ? p.InputHoverBorder : p.InputBorder));
+
+            using (GraphicsPath path = ThemeManager.CreateRoundedRect(boxRect, r))
+            using (SolidBrush br = new SolidBrush(boxFill))
+            using (Pen pen = new Pen(boxBorder, Math.Max(1.2f, 1.2f * ThemeManager.DpiScale)))
+            {
+                g.FillPath(br, path);
+                g.DrawPath(pen, path);
+            }
+
+            if (Checked)
+            {
+                Color checkColor = Enabled ? p.OnPrimary : p.DisabledText;
+                using (Pen ckPen = new Pen(checkColor, Math.Max(1.8f, 1.8f * ThemeManager.DpiScale)))
+                {
+                    ckPen.StartCap = LineCap.Round;
+                    ckPen.EndCap = LineCap.Round;
+                    ckPen.LineJoin = LineJoin.Round;
+                    float x = boxRect.X;
+                    float y = boxRect.Y;
+                    float s = boxRect.Width;
+                    g.DrawLines(ckPen, new PointF[]
+                    {
+                        new PointF(x + s * 0.22f, y + s * 0.52f),
+                        new PointF(x + s * 0.42f, y + s * 0.72f),
+                        new PointF(x + s * 0.78f, y + s * 0.30f)
+                    });
+                }
+            }
+
+            int textX = boxSz + ThemeManager.S(8);
+            Rectangle textRect = new Rectangle(textX, 0, Math.Max(0, Width - textX), Height);
+            TextRenderer.DrawText(g, Text ?? string.Empty, Font, textRect,
+                Enabled ? p.TextPrimary : p.DisabledText,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    internal sealed class ModernRadioButton : RadioButton, IThemeable
+    {
+        private bool hovered;
+
+        public ModernRadioButton()
+        {
+            SetStyle(ControlStyles.UserPaint |
+                     ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.ResizeRedraw, true);
+            DoubleBuffered = true;
+            Cursor = Cursors.Hand;
+        }
+
+        public void ApplyTheme(ThemePalette palette)
+        {
+            BackColor = ThemeManager.ResolveParentBg(this, palette);
+            ForeColor = Enabled ? palette.TextPrimary : palette.DisabledText;
+            Invalidate();
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            hovered = true;
+            base.OnMouseEnter(e);
+            Invalidate();
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            hovered = false;
+            base.OnMouseLeave(e);
+            Invalidate();
+        }
+
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            base.OnEnabledChanged(e);
+            Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+            Invalidate();
+        }
+
+        public override Size GetPreferredSize(Size proposedSize)
+        {
+            Size textSz = TextRenderer.MeasureText(Text ?? string.Empty, Font,
+                new Size(proposedSize.Width > 0 ? Math.Max(40, proposedSize.Width - ThemeManager.S(26)) : int.MaxValue, int.MaxValue),
+                TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            int box = ThemeManager.S(16);
+            int gap = ThemeManager.S(8);
+            return new Size(box + gap + textSz.Width + ThemeManager.S(6), Math.Max(box + ThemeManager.S(4), textSz.Height + ThemeManager.S(4)));
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            ThemePalette p = ThemeManager.Current;
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+            Color bg = ThemeManager.ResolveParentBg(this, p);
+            g.Clear(bg);
+
+            int d = ThemeManager.S(16);
+            int y = Math.Max(1, (Height - d) / 2);
+            RectangleF outer = new RectangleF(1f, y, d - 1f, d - 1f);
+
+            Color fill = Enabled ? p.InputBg : p.InputDisabledBg;
+            Color border = !Enabled
+                ? p.Border
+                : (Checked ? p.Primary : (hovered ? p.InputHoverBorder : p.InputBorder));
+
+            using (SolidBrush br = new SolidBrush(fill))
+            using (Pen pen = new Pen(border, Math.Max(1.4f, 1.4f * ThemeManager.DpiScale)))
+            {
+                g.FillEllipse(br, outer);
+                g.DrawEllipse(pen, outer);
+            }
+
+            if (Checked)
+            {
+                float inset = outer.Width * 0.27f;
+                RectangleF dot = new RectangleF(outer.X + inset, outer.Y + inset,
+                    outer.Width - inset * 2f, outer.Height - inset * 2f);
+                using (SolidBrush dotBr = new SolidBrush(Enabled ? p.Primary : p.DisabledText))
+                {
+                    g.FillEllipse(dotBr, dot);
+                }
+            }
+
+            int textX = d + ThemeManager.S(8);
+            Rectangle textRect = new Rectangle(textX, 0, Math.Max(0, Width - textX), Height);
+            TextFormatFlags flags = AutoSize
+                ? (TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix)
+                : (TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, Text ?? string.Empty, Font, textRect,
+                Enabled ? p.TextPrimary : p.DisabledText, flags);
+        }
+    }
+
     internal sealed class WideDropDownComboBox : ComboBox, IThemeable
     {
+        private const int WM_PAINT = 0x000F;
+        private const int WM_NCPAINT = 0x0085;
+        private const int WM_CTLCOLOREDIT = 0x0133;
+        private const int WM_CTLCOLORSTATIC = 0x0138;
+        private const int SW_HIDE = 0;
+        private const int SW_SHOW = 5;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT
+        {
+            public int Left, Top, Right, Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct COMBOBOXINFO
+        {
+            public int cbSize;
+            public RECT rcItem;
+            public RECT rcButton;
+            public int stateButton;
+            public IntPtr hwndCombo;
+            public IntPtr hwndEdit;
+            public IntPtr hwndList;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool GetComboBoxInfo(IntPtr hwndCombo, ref COMBOBOXINFO info);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetWindowDC(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool MoveWindow(IntPtr hWnd, int x, int y, int nWidth, int nHeight, bool bRepaint);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateSolidBrush(int crColor);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteObject(IntPtr hObject);
+
+        [DllImport("gdi32.dll")]
+        private static extern int SetBkColor(IntPtr hdc, int crColor);
+
+        [DllImport("gdi32.dll")]
+        private static extern int SetTextColor(IntPtr hdc, int crColor);
+
+        [DllImport("uxtheme.dll", EntryPoint = "SetWindowTheme", CharSet = CharSet.Unicode)]
+        private static extern int SetListWindowTheme(IntPtr hWnd, string pszSubAppName, string pszSubIdList);
+
         private ToolTip tip;
         private string lastTipText = string.Empty;
+        private bool hovered;
+        private IntPtr editBrush = IntPtr.Zero;
+        private Color editBrushColor = Color.Empty;
 
         public WideDropDownComboBox()
         {
             Font = ThemeManager.BodyFont;
             IntegralHeight = false;
             MaxDropDownItems = 16;
+            DrawMode = DrawMode.OwnerDrawFixed;
+            FlatStyle = FlatStyle.Flat;
+            ItemHeight = Math.Max(ThemeManager.S(20), Font.Height + ThemeManager.S(3));
             tip = new ToolTip();
             tip.InitialDelay = 250;
             tip.AutoPopDelay = 12000;
             tip.ReshowDelay = 100;
+            ApplyTheme(ThemeManager.Current);
         }
 
         protected override void Dispose(bool disposing)
@@ -800,14 +1285,107 @@ namespace MCHostSwitcher.UI
                 tip.Dispose();
                 tip = null;
             }
+            if (editBrush != IntPtr.Zero)
+            {
+                DeleteObject(editBrush);
+                editBrush = IntPtr.Zero;
+            }
             base.Dispose(disposing);
+        }
+
+        private IntPtr GetEditBrush(Color color)
+        {
+            if (editBrush != IntPtr.Zero && editBrushColor == color)
+            {
+                return editBrush;
+            }
+            if (editBrush != IntPtr.Zero)
+            {
+                DeleteObject(editBrush);
+                editBrush = IntPtr.Zero;
+            }
+            editBrush = CreateSolidBrush(ColorTranslator.ToWin32(color));
+            editBrushColor = color;
+            return editBrush;
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            ApplyPopupTheme(ThemeManager.Current);
+            SyncEditChild();
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            SyncEditChild();
+            Invalidate();
+        }
+
+        private Rectangle ComputeInnerEditRect()
+        {
+            int padX = ThemeManager.S(9);
+            int arrowAreaW = ThemeManager.S(26);
+            int eh = Math.Min(Math.Max(10, Height - ThemeManager.S(8)), Font.Height + ThemeManager.S(2));
+            int padY = Math.Max(ThemeManager.S(4), (Height - eh) / 2);
+            int ew = Math.Max(10, Width - padX - arrowAreaW - ThemeManager.S(2));
+            return new Rectangle(padX, padY, ew, Math.Max(8, eh));
+        }
+
+        private void SyncEditChild()
+        {
+            if (!IsHandleCreated || DropDownStyle != ComboBoxStyle.DropDown) return;
+            try
+            {
+                COMBOBOXINFO info = new COMBOBOXINFO();
+                info.cbSize = Marshal.SizeOf(typeof(COMBOBOXINFO));
+                if (GetComboBoxInfo(Handle, ref info) && info.hwndEdit != IntPtr.Zero)
+                {
+                    if (!Enabled)
+                    {
+                        ShowWindow(info.hwndEdit, SW_HIDE);
+                    }
+                    else
+                    {
+                        Rectangle r = ComputeInnerEditRect();
+                        MoveWindow(info.hwndEdit, r.X, r.Y, r.Width, r.Height, true);
+                        ShowWindow(info.hwndEdit, SW_SHOW);
+                    }
+                }
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        private void ApplyPopupTheme(ThemePalette palette)
+        {
+            ThemeManager.ApplyControlTheme(this, palette.IsDark ? "DarkMode_CFD" : "Explorer");
+            try
+            {
+                if (IsHandleCreated)
+                {
+                    COMBOBOXINFO info = new COMBOBOXINFO();
+                    info.cbSize = Marshal.SizeOf(typeof(COMBOBOXINFO));
+                    if (GetComboBoxInfo(Handle, ref info) && info.hwndList != IntPtr.Zero)
+                    {
+                        SetListWindowTheme(info.hwndList, palette.IsDark ? "DarkMode_Explorer" : "Explorer", null);
+                    }
+                }
+            }
+            catch (Exception)
+            {
+            }
         }
 
         public void ApplyTheme(ThemePalette palette)
         {
-            BackColor = palette.InputBg;
-            ForeColor = palette.TextPrimary;
-            FlatStyle = palette.IsDark ? FlatStyle.Flat : FlatStyle.Standard;
+            BackColor = Enabled ? palette.InputBg : palette.InputDisabledBg;
+            ForeColor = Enabled ? palette.TextPrimary : palette.DisabledText;
+            FlatStyle = FlatStyle.Flat;
+            ApplyPopupTheme(palette);
+            SyncEditChild();
             Invalidate();
         }
 
@@ -849,24 +1427,220 @@ namespace MCHostSwitcher.UI
         {
             UpdateDropDownWidth();
             base.OnDropDown(e);
+            Invalidate();
+        }
+
+        protected override void OnDropDownClosed(EventArgs e)
+        {
+            base.OnDropDownClosed(e);
+            Invalidate();
+        }
+
+        protected override void OnGotFocus(EventArgs e)
+        {
+            base.OnGotFocus(e);
+            Invalidate();
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            base.OnLostFocus(e);
+            Invalidate();
+        }
+
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            base.OnEnabledChanged(e);
+            ThemePalette p = ThemeManager.Current;
+            BackColor = Enabled ? p.InputBg : p.InputDisabledBg;
+            ForeColor = Enabled ? p.TextPrimary : p.DisabledText;
+            SyncEditChild();
+            Invalidate();
         }
 
         protected override void OnMouseEnter(EventArgs e)
         {
+            hovered = true;
             base.OnMouseEnter(e);
             RefreshToolTip();
+            Invalidate();
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            hovered = false;
+            base.OnMouseLeave(e);
+            Invalidate();
         }
 
         protected override void OnSelectedIndexChanged(EventArgs e)
         {
             base.OnSelectedIndexChanged(e);
             RefreshToolTip();
+            Invalidate();
         }
 
         protected override void OnTextChanged(EventArgs e)
         {
             base.OnTextChanged(e);
             RefreshToolTip();
+            if (!Enabled) Invalidate();
+        }
+
+        protected override void OnDrawItem(DrawItemEventArgs e)
+        {
+            ThemePalette p = ThemeManager.Current;
+            Graphics g = e.Graphics;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+            bool isEditBox = (e.State & DrawItemState.ComboBoxEdit) != 0;
+            bool isSelected = !isEditBox && (e.State & DrawItemState.Selected) != 0;
+            Color bg = !Enabled
+                ? p.InputDisabledBg
+                : (isSelected ? p.PrimaryTint : p.InputBg);
+            Color fg = !Enabled
+                ? p.DisabledText
+                : (isSelected ? p.Primary : p.TextPrimary);
+
+            using (SolidBrush br = new SolidBrush(bg))
+            {
+                g.FillRectangle(br, e.Bounds);
+            }
+
+            if (e.Index >= 0 && e.Index < Items.Count)
+            {
+                string text = GetItemText(Items[e.Index]);
+                int padX = ThemeManager.S(8);
+                Rectangle txtRect = new Rectangle(e.Bounds.X + padX, e.Bounds.Y,
+                    Math.Max(0, e.Bounds.Width - padX - ThemeManager.S(4)), e.Bounds.Height);
+                TextRenderer.DrawText(g, text ?? string.Empty, Font, txtRect, fg,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                    TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_CTLCOLOREDIT || m.Msg == WM_CTLCOLORSTATIC)
+            {
+                ThemePalette p = ThemeManager.Current;
+                Color fill = Enabled ? p.InputBg : p.InputDisabledBg;
+                Color fg = Enabled ? p.TextPrimary : p.DisabledText;
+                SetBkColor(m.WParam, ColorTranslator.ToWin32(fill));
+                SetTextColor(m.WParam, ColorTranslator.ToWin32(fg));
+                m.Result = GetEditBrush(fill);
+                return;
+            }
+            if (m.Msg == WM_NCPAINT)
+            {
+                m.Result = IntPtr.Zero;
+                if (IsHandleCreated && Width > 4 && Height > 4)
+                {
+                    PaintModernChrome();
+                }
+                return;
+            }
+            base.WndProc(ref m);
+            if (m.Msg == WM_PAINT && IsHandleCreated && Width > 4 && Height > 4)
+            {
+                SyncEditChild();
+                PaintModernChrome();
+            }
+        }
+
+        private void PaintModernChrome()
+        {
+            ThemePalette p = ThemeManager.Current;
+            Color outerBg = ThemeManager.ResolveParentBg(this, p);
+            Color fill = Enabled ? p.InputBg : p.InputDisabledBg;
+            bool active = Enabled && (Focused || DroppedDown);
+            Color border = !Enabled
+                ? p.Border
+                : (active ? p.Primary : (hovered ? p.InputHoverBorder : p.InputBorder));
+            float borderW = active ? Math.Max(1.5f, 1.4f * ThemeManager.DpiScale) : Math.Max(1f, 0.9f * ThemeManager.DpiScale);
+            Color arrowColor = !Enabled ? p.DisabledText : (active ? p.Primary : p.TextSecondary);
+
+            IntPtr hdc = GetWindowDC(Handle);
+            if (hdc == IntPtr.Zero) return;
+            try
+            {
+                using (Graphics g = Graphics.FromHdc(hdc))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+                    RectangleF rect = new RectangleF(0.6f, 0.6f, Width - 1.6f, Height - 1.6f);
+                    float radius = ThemeManager.SF(8f);
+                    int arrowAreaW = ThemeManager.S(26);
+
+                    if (DropDownStyle == ComboBoxStyle.DropDownList || !Enabled)
+                    {
+                        using (SolidBrush outBr = new SolidBrush(outerBg))
+                        {
+                            g.FillRectangle(outBr, 0, 0, Width, Height);
+                        }
+                        using (GraphicsPath path = ThemeManager.CreateRoundedRect(rect, radius))
+                        using (SolidBrush fillBr = new SolidBrush(fill))
+                        using (Pen pen = new Pen(border, borderW))
+                        {
+                            g.FillPath(fillBr, path);
+                            g.DrawPath(pen, path);
+                        }
+
+                        string text = DropDownStyle == ComboBoxStyle.DropDownList
+                            ? (SelectedIndex >= 0 && SelectedIndex < Items.Count ? GetItemText(Items[SelectedIndex]) : (Text ?? string.Empty))
+                            : (Text ?? string.Empty);
+                        int padX = ThemeManager.S(10);
+                        Rectangle txtRect = new Rectangle(padX, 0,
+                            Math.Max(0, Width - padX - arrowAreaW), Height);
+                        TextRenderer.DrawText(g, text ?? string.Empty, Font, txtRect,
+                            Enabled ? p.TextPrimary : p.DisabledText,
+                            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                            TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+                        DrawChevron(g, Width - arrowAreaW / 2f - ThemeManager.SF(1f), Height / 2f, arrowColor);
+                    }
+                    else
+                    {
+                        Rectangle editRect = ComputeInnerEditRect();
+                        g.ExcludeClip(editRect);
+                        using (SolidBrush outBr = new SolidBrush(outerBg))
+                        {
+                            g.FillRectangle(outBr, 0, 0, Width, Height);
+                        }
+                        using (GraphicsPath path = ThemeManager.CreateRoundedRect(rect, radius))
+                        using (SolidBrush fillBr = new SolidBrush(fill))
+                        using (Pen pen = new Pen(border, borderW))
+                        {
+                            g.FillPath(fillBr, path);
+                            g.DrawPath(pen, path);
+                        }
+                        DrawChevron(g, Width - arrowAreaW / 2f - ThemeManager.SF(1f), Height / 2f, arrowColor);
+                    }
+                }
+            }
+            finally
+            {
+                ReleaseDC(Handle, hdc);
+            }
+        }
+
+        private static void DrawChevron(Graphics g, float cx, float cy, Color color)
+        {
+            float halfW = ThemeManager.SF(4.2f);
+            float halfH = ThemeManager.SF(2.2f);
+            using (Pen pen = new Pen(color, Math.Max(1.4f, 1.5f * ThemeManager.DpiScale)))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+                g.DrawLines(pen, new PointF[]
+                {
+                    new PointF(cx - halfW, cy - halfH),
+                    new PointF(cx, cy + halfH),
+                    new PointF(cx + halfW, cy - halfH)
+                });
+            }
         }
 
         private void RefreshToolTip()

@@ -17,12 +17,18 @@ namespace MCHostSwitcher.Core
     }
 
     /// <summary>
-    /// Writes Xaero World Map 1.39.2 region.xaero binary format (version 393224 = 6.8)
+    /// Writes Xaero World Map region.xaero v4.8, v6.8, v7.8, or v8.8
     /// into standard &lt;rx&gt;_&lt;rz&gt;.zip archives with single entry "region.xaero".
     /// </summary>
     public static class XaeroRegionWriter
     {
+        public const int LegacyFormatVersion = 262152; // (4 << 16) | 8
         public const int FormatVersion = 393224; // (6 << 16) | 8
+        public const int V7FormatVersion = 458760; // (7 << 16) | 8
+        public const int V8FormatVersion = 524296; // (8 << 16) | 8
+        public const int DataVersion118 = 2860;
+        public const int DataVersion1215 = 4325;
+        public const int DataVersion263 = 5023;
         public const byte HeaderMarker = 0xFF;
         public const byte WorldInterpretationVersion = 1;
         public const int SurfaceCaveStart = int.MaxValue;
@@ -38,7 +44,7 @@ namespace MCHostSwitcher.Core
         private const int OverlayFlagNotWater = 1;
         private const int OverlayFlagNewBlockPalette = 1024;
 
-        public static XaeroRegionWriteResult WriteRegionZip(ScannedRegion region, string outputZipPath)
+        public static XaeroRegionWriteResult WriteRegionZip(ScannedRegion region, string outputZipPath, int? formatVersion = null)
         {
             XaeroRegionWriteResult stats = new XaeroRegionWriteResult();
             stats.OutputZipPath = outputZipPath;
@@ -53,7 +59,7 @@ namespace MCHostSwitcher.Core
                 Directory.CreateDirectory(dir);
             }
 
-            byte[] raw = EncodeRegionBytes(region, stats);
+            byte[] raw = EncodeRegionBytes(region, stats, formatVersion);
             stats.RawByteCount = raw.Length;
 
             string tempPath = outputZipPath + ".tmp";
@@ -89,15 +95,40 @@ namespace MCHostSwitcher.Core
             }
         }
 
-        public static byte[] EncodeRegionBytes(ScannedRegion region, XaeroRegionWriteResult stats)
+        public static int SelectOfflineFormatVersion(ScannedRegion scanned, int worldDataVersion)
         {
+            int maxChunkDv = scanned != null ? scanned.MaxChunkDataVersion : 0;
+            int effectiveDv = Math.Max(worldDataVersion, maxChunkDv);
+            if ((scanned != null && scanned.UsesV8ChunkFormat) || effectiveDv >= DataVersion263)
+            {
+                return V8FormatVersion;
+            }
+            if (effectiveDv >= DataVersion1215)
+            {
+                return V7FormatVersion;
+            }
+            if (scanned != null && scanned.LegacyOnly && worldDataVersion < DataVersion118 && maxChunkDv < DataVersion118)
+            {
+                return LegacyFormatVersion;
+            }
+            return FormatVersion;
+        }
+
+        public static byte[] EncodeRegionBytes(ScannedRegion region, XaeroRegionWriteResult stats,
+            int? formatVersion = null)
+        {
+            int version = formatVersion ?? SelectOfflineFormatVersion(region, -1);
+            if (version != LegacyFormatVersion && version != FormatVersion &&
+                version != V7FormatVersion && version != V8FormatVersion)
+                throw new ArgumentOutOfRangeException("formatVersion");
+            bool useV8Keys = version == V8FormatVersion;
             Dictionary<string, int> blockPalette = new Dictionary<string, int>(StringComparer.Ordinal);
             Dictionary<string, int> biomePalette = new Dictionary<string, int>(StringComparer.Ordinal);
 
             using (MemoryStream ms = new MemoryStream(262144))
             {
                 ms.WriteByte(HeaderMarker);
-                WriteIntBE(ms, FormatVersion);
+                WriteIntBE(ms, version);
 
                 int loadedTiles = 0;
                 for (int chunkX = 0; chunkX < 8; chunkX++)
@@ -140,7 +171,7 @@ namespace MCHostSwitcher.Core
                                     for (int bz = 0; bz < 16; bz++)
                                     {
                                         ScannedPixel px = tile.Pixels[bx, bz];
-                                        WritePixel(ms, px, blockPalette, biomePalette);
+                                        WritePixel(ms, px, blockPalette, biomePalette, useV8Keys);
                                     }
                                 }
 
@@ -166,7 +197,8 @@ namespace MCHostSwitcher.Core
             Stream s,
             ScannedPixel px,
             Dictionary<string, int> blockPalette,
-            Dictionary<string, int> biomePalette)
+            Dictionary<string, int> biomePalette,
+            bool useV8Keys)
         {
             BlockStateEntry state = (px != null && px.State != null) ? px.State : BlockStateEntry.Air;
             bool isGrass = state.IsGrassBlockDefault;
@@ -234,7 +266,7 @@ namespace MCHostSwitcher.Core
             {
                 if (isNewBlock)
                 {
-                    WriteUnnamedCompoundNbt(s, state.RawCompoundPayload);
+                    WriteUnnamedCompoundNbt(s, NormalizeBlockStatePayload(state, useV8Keys));
                     blockPalette[state.CanonicalKey] = blockPalette.Count;
                 }
                 else
@@ -255,7 +287,7 @@ namespace MCHostSwitcher.Core
                 s.WriteByte((byte)ovCount);
                 for (int i = 0; i < ovCount; i++)
                 {
-                    WriteOverlay(s, px.Overlays[i], blockPalette);
+                    WriteOverlay(s, px.Overlays[i], blockPalette, useV8Keys);
                 }
             }
 
@@ -273,7 +305,7 @@ namespace MCHostSwitcher.Core
             }
         }
 
-        private static void WriteOverlay(Stream s, ScannedOverlay ov, Dictionary<string, int> blockPalette)
+        private static void WriteOverlay(Stream s, ScannedOverlay ov, Dictionary<string, int> blockPalette, bool useV8Keys)
         {
             BlockStateEntry state = (ov != null && ov.State != null) ? ov.State : BlockStateEntry.Water;
             bool isWater = state.IsWater;
@@ -307,7 +339,7 @@ namespace MCHostSwitcher.Core
             {
                 if (isNew)
                 {
-                    WriteUnnamedCompoundNbt(s, state.RawCompoundPayload);
+                    WriteUnnamedCompoundNbt(s, NormalizeBlockStatePayload(state, useV8Keys));
                     blockPalette[state.CanonicalKey] = blockPalette.Count;
                 }
                 else
@@ -315,6 +347,96 @@ namespace MCHostSwitcher.Core
                     WriteIntBE(s, palIdx);
                 }
             }
+        }
+
+        private static byte[] NormalizeBlockStatePayload(BlockStateEntry state, bool useV8Keys)
+        {
+            string targetNameKey = useV8Keys ? "id" : "Name";
+            string targetPropsKey = useV8Keys ? "properties" : "Properties";
+            string blockName = (state != null && !string.IsNullOrEmpty(state.Name)) ? state.Name : "minecraft:air";
+            byte[] raw = state != null ? state.RawCompoundPayload : null;
+
+            NbtTag propsTag = null;
+            if (raw != null && raw.Length > 0)
+            {
+                List<NbtTag> fields = NbtReader.Children(raw, 0);
+                if (fields.Count == 1 && fields[0].Name.Length == 0 && fields[0].Type == NbtReader.TagString)
+                {
+                    string wrapped = NbtReader.ReadString(raw, fields[0].Start);
+                    if (!string.IsNullOrEmpty(wrapped))
+                    {
+                        blockName = wrapped;
+                    }
+                }
+                else
+                {
+                    NbtTag nTag = NbtReader.Find(fields, "id") ?? NbtReader.Find(fields, "Name");
+                    if (nTag != null && nTag.Type == NbtReader.TagString)
+                    {
+                        string parsedName = NbtReader.ReadString(raw, nTag.Start);
+                        if (!string.IsNullOrEmpty(parsedName))
+                        {
+                            blockName = parsedName;
+                        }
+                    }
+
+                    NbtTag pTag = NbtReader.Find(fields, "properties") ?? NbtReader.Find(fields, "Properties");
+                    if (pTag != null && pTag.Type == NbtReader.TagCompound && pTag.End - pTag.Start > 1)
+                    {
+                        propsTag = pTag;
+                    }
+
+                    bool hasExactName = nTag != null && string.Equals(nTag.Name, targetNameKey, StringComparison.Ordinal) &&
+                        NbtReader.Find(fields, useV8Keys ? "Name" : "id") == null;
+                    bool hasExactProps = (propsTag == null &&
+                        NbtReader.Find(fields, "Properties") == null &&
+                        NbtReader.Find(fields, "properties") == null) ||
+                        (propsTag != null && string.Equals(propsTag.Name, targetPropsKey, StringComparison.Ordinal) &&
+                        NbtReader.Find(fields, useV8Keys ? "Properties" : "properties") == null);
+                    bool hasEmptyKey = NbtReader.Find(fields, string.Empty) != null;
+                    if (hasExactName && hasExactProps && !hasEmptyKey && fields.Count == (propsTag != null ? 2 : 1))
+                    {
+                        return raw;
+                    }
+                }
+            }
+
+            byte[] keyBytes = Encoding.UTF8.GetBytes(targetNameKey);
+            byte[] valBytes = Encoding.UTF8.GetBytes(blockName);
+            int propsPayloadLen = propsTag != null ? (propsTag.End - propsTag.Start) : 0;
+            byte[] propsKeyBytes = propsTag != null ? Encoding.UTF8.GetBytes(targetPropsKey) : null;
+
+            int totalLen = 1 + 2 + keyBytes.Length + 2 + valBytes.Length + 1;
+            if (propsTag != null)
+            {
+                totalLen += 1 + 2 + propsKeyBytes.Length + propsPayloadLen;
+            }
+
+            byte[] output = new byte[totalLen];
+            int p = 0;
+            output[p++] = NbtReader.TagString;
+            output[p++] = (byte)((keyBytes.Length >> 8) & 0xFF);
+            output[p++] = (byte)(keyBytes.Length & 0xFF);
+            Buffer.BlockCopy(keyBytes, 0, output, p, keyBytes.Length);
+            p += keyBytes.Length;
+            output[p++] = (byte)((valBytes.Length >> 8) & 0xFF);
+            output[p++] = (byte)(valBytes.Length & 0xFF);
+            Buffer.BlockCopy(valBytes, 0, output, p, valBytes.Length);
+            p += valBytes.Length;
+
+            if (propsTag != null)
+            {
+                output[p++] = NbtReader.TagCompound;
+                output[p++] = (byte)((propsKeyBytes.Length >> 8) & 0xFF);
+                output[p++] = (byte)(propsKeyBytes.Length & 0xFF);
+                Buffer.BlockCopy(propsKeyBytes, 0, output, p, propsKeyBytes.Length);
+                p += propsKeyBytes.Length;
+                Buffer.BlockCopy(raw, propsTag.Start, output, p, propsPayloadLen);
+                p += propsPayloadLen;
+            }
+
+            output[p] = NbtReader.TagEnd;
+            return output;
         }
 
         private static void WriteUnnamedCompoundNbt(Stream s, byte[] rawCompoundPayload)
